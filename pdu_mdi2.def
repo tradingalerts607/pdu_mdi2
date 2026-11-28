@@ -1,39 +1,55 @@
-LIBRARY pdu_mdi2
+LIBRARY "pdu_mdi2"
 EXPORTS
-    PDUCancelComPrimitive
-    PDUConnect
+    ; ISO 22900-2 D-PDU API standard exports
     PDUConstruct
+    PDUDestruct
+    PDUIoCtl
+    PDUGetVersion
+    PDUGetStatus
+    PDUGetLastError
+    PDUGetResourceStatus
     PDUCreateComLogicalLink
     PDUDestroyComLogicalLink
-    PDUDestroyItem
-    PDUDestroyItems
-    PDUDestruct
+    PDUConnect
     PDUDisconnect
-    PDUGetComParam
-    PDUGetConflictingResources
-    PDUGetEventItem
-    PDUGetEventItems
-    PDUGetLastError
-    PDUGetModuleIds
-	PDUGetDeviceIds
-    PDUOpenDevice
-    PDUOpenResource
-    PDUGetObjectId
-    PDUGetObjectIds
-    PDUGetResourceIds
-    PDUGetResourceStatus
-    PDUGetStatus
-    PDUGetTimestamp
-    PDUGetUniqueRespIdTable
-    PDUGetVersion
-    PDUIoCtl
     PDULockResource
+    PDUUnlockResource
+    PDUGetComParam
+    PDUSetComParam
+    PDUStartComPrimitive
+    PDUCancelComPrimitive
+    PDUGetEventItem
+    PDUDestroyItem
+    PDURegisterEventCallback
+    PDUGetObjectId
+    PDUGetModuleIds
+    PDUGetResourceIds
+    PDUGetConflictingResources
+    PDUGetUniqueRespIdTable
+    PDUSetUniqueRespIdTable
     PDUModuleConnect
     PDUModuleDisconnect
-    PDURegisterEventCallback
-    PDUSetComParam
-    PDUSetUniqueRespIdTable
-    PDUStartComPrimitive
-    PDUUnlockResource
-    DllRegisterServer
-    DllUnregisterServer
+    PDUGetTimestamp
+
+    ; Bosch / GM MDI legacy & extended exports
+    PDUGetObjectIds
+    PDUGetEventItems
+    PDUDestroyItems
+    PDUGetDeviceIds
+    PDUOpenDevice
+    PDUOpenResource
+
+    ; VCI surface stubs
+    VCIAPIDestruct
+    VCIConnect
+    VCIConnectIP
+    VCIDisconnect
+    VCIGetA2D
+    VCIGetLED
+    VCIRegisterEventCallback
+    VCISetLogServer
+    VCIStopLogging
+
+    ; COM / rundll32 registration
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE

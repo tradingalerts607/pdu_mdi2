@@ -1,36 +1,45 @@
 LIBRARY "pdu_mdi2"
 EXPORTS
-    ; PDU core
+    ; ISO 22900-2 D-PDU API standard exports
     PDUConstruct
     PDUDestruct
-    PDUGetModuleIds
-    PDUGetDeviceIds
-    PDUOpenDevice
-    PDUOpenResource
-    PDUGetResourceIds
-    PDUGetObjectId
-    PDUGetObjectIds
+    PDUIoCtl
     PDUGetVersion
     PDUGetStatus
+    PDUGetLastError
+    PDUGetResourceStatus
     PDUCreateComLogicalLink
     PDUDestroyComLogicalLink
     PDUConnect
     PDUDisconnect
+    PDULockResource
+    PDUUnlockResource
+    PDUGetComParam
+    PDUSetComParam
     PDUStartComPrimitive
     PDUCancelComPrimitive
     PDUGetEventItem
-    PDURegisterEventCallback
-    PDUSetComParam
-    PDUGetComParam
-    PDUSetUniqueRespIdTable
-    PDUGetUniqueRespIdTable
-    PDUIoCtl
     PDUDestroyItem
-    PDUDestroyItems
-    PDUGetLastError
+    PDURegisterEventCallback
+    PDUGetObjectId
+    PDUGetModuleIds
+    PDUGetResourceIds
+    PDUGetConflictingResources
+    PDUGetUniqueRespIdTable
+    PDUSetUniqueRespIdTable
+    PDUModuleConnect
+    PDUModuleDisconnect
     PDUGetTimestamp
 
-    ; VCI surface (stubs)
+    ; Bosch / GM MDI legacy & extended exports
+    PDUGetObjectIds
+    PDUGetEventItems
+    PDUDestroyItems
+    PDUGetDeviceIds
+    PDUOpenDevice
+    PDUOpenResource
+
+    ; VCI surface stubs
     VCIAPIDestruct
     VCIConnect
     VCIConnectIP
@@ -41,6 +50,6 @@ EXPORTS
     VCISetLogServer
     VCIStopLogging
 
-    ; Registration
-    DllRegisterServer
-    DllUnregisterServer
+    ; COM / rundll32 registration
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE

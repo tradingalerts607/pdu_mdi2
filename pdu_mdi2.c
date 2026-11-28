@@ -1,69 +1,125 @@
 /*
-* pdu_mdi2.c
-* ISO 22900-2 D-PDU API shim � GM MDI 2 / SM2 Pro / Tech2Win
-*
-* Data flow:
-*   Tech2Win
-*     +- PDUStartComPrimitive()  --? PassThruWriteMsgs()  --? SM2 hardware --? VPW bus
-*     +- PDUGetEventItem()       ?-- event queue          ?-- RX thread
-*                                                              +- PassThruReadMsgs() ?-- SM2
-*
-* Build (MinGW):
-*   gcc -shared -o pdu_mdi2.dll pdu_mdi2.c -lole32 -Wl,--out-implib,pdu_mdi2.lib
-* Build (MSVC):
-*   cl /LD pdu_mdi2.c /Fe:pdu_mdi2.dll ole32.lib
-*
-* Deployment:
-*   1. Run install_registry.reg (or pdu_mdi2.dll --register) to register the DLL
-*   2. Place pdu_mdi2.dll + MDI2.mdi in same directory
-*   3. smj2534.dll must be on PATH or same directory
-*/
+ * pdu_mdi2.c
+ * ISO 22900-2:2009 D-PDU API Bridge — Bosch GM MDI 2 -> Scanmatik 2 Pro (SM2 Pro)
+ * Target: GM Tech2Win / GDS2 over GM Class 2 (SAE J1850 VPW @ 10.4 kbps)
+ *
+ * Pure C (C89/MSVC compatible for legacy & modern Visual Studio, Win32 x86 DLL).
+ *
+ * Build (MSVC):
+ *   cl /LD /MT pdu_mdi2.c /Fe:pdu_mdi2.dll Source.def advapi32.lib ole32.lib
+ */
 
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+
 #include <windows.h>
-#include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
 #include <process.h>
-#include <stdio.h> 
-#include <stdarg.h>	
 #include <errno.h>
+
+/* =========================================================================
+ * Portable fixed-width types (works on VS2005/2008 through VS2022 + MinGW)
+ * ========================================================================= */
+#if defined(_MSC_VER) && (_MSC_VER < 1600)
+typedef unsigned __int8   pdu_u8;
+typedef signed __int8     pdu_s8;
+typedef unsigned __int16  pdu_u16;
+typedef signed __int16    pdu_s16;
+typedef unsigned __int32  pdu_u32;
+typedef signed __int32    pdu_s32;
+typedef unsigned __int64  pdu_u64;
+#else
+#include <stdint.h>
+typedef uint8_t   pdu_u8;
+typedef int8_t    pdu_s8;
+typedef uint16_t  pdu_u16;
+typedef int16_t   pdu_s16;
+typedef uint32_t  pdu_u32;
+typedef int32_t   pdu_s32;
+typedef uint64_t  pdu_u64;
+#endif
+
+static int pdu_snprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    int ret;
+    va_list args;
+    if (!buf || size == 0) return 0;
+    va_start(args, fmt);
+#if defined(_MSC_VER)
+    ret = _vsnprintf(buf, size - 1, fmt, args);
+#else
+    ret = vsnprintf(buf, size - 1, fmt, args);
+#endif
+    va_end(args);
+    buf[size - 1] = '\0';
+    return ret;
+}
+
+static char *pdu_strdup(const char *s)
+{
+    size_t len;
+    char *copy;
+    if (!s) return NULL;
+    len = strlen(s) + 1;
+    copy = (char *)malloc(len);
+    if (copy) memcpy(copy, s, len);
+    return copy;
+}
+
+/* =========================================================================
+ * Thread-safe logging (preserves logmsg, LOG0, LOG1, TRACE)
+ * ========================================================================= */
+static CRITICAL_SECTION g_LogLock;
+static volatile LONG    g_LogLockInit = 0;
 
 static void logmsg(const char *fmt, ...)
 {
-	CreateDirectoryA("C:\\GM", NULL);
+    FILE *f1;
+    FILE *f2;
+    SYSTEMTIME st;
+    DWORD tid;
+    va_list args;
 
-	FILE *f1 = fopen("C:\\GM\\mdi2_shim.log", "a");
-	FILE *f2 = fopen("mdi2_shim.log", "a");
+    if (g_LogLockInit) EnterCriticalSection(&g_LogLock);
 
-	SYSTEMTIME st;
-	GetLocalTime(&st);
-	DWORD tid = GetCurrentThreadId();
+    CreateDirectoryA("C:\\GM", NULL);
 
-	if (f1) {
-		fprintf(f1, "[%02d:%02d:%02d.%03d] [TID %lu] ",
-			st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-			(unsigned long)tid);
-		va_list args;
-		va_start(args, fmt);
-		vfprintf(f1, fmt, args);
-		va_end(args);
-		fprintf(f1, "\n");
-		fclose(f1);
-	}
+    f1 = fopen("C:\\GM\\mdi2_shim.log", "a");
+    f2 = fopen("mdi2_shim.log", "a");
 
-	if (f2) {
-		fprintf(f2, "[%02d:%02d:%02d.%03d] [TID %lu] ",
-			st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-			(unsigned long)tid);
-		va_list args;
-		va_start(args, fmt);
-		vfprintf(f2, fmt, args);
-		va_end(args);
-		fprintf(f2, "\n");
-		fclose(f2);
-	}
+    GetLocalTime(&st);
+    tid = GetCurrentThreadId();
+
+    if (f1) {
+        fprintf(f1, "[%02d:%02d:%02d.%03d] [TID %lu] ",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+            (unsigned long)tid);
+        va_start(args, fmt);
+        vfprintf(f1, fmt, args);
+        va_end(args);
+        fprintf(f1, "\n");
+        fclose(f1);
+    }
+
+    if (f2) {
+        fprintf(f2, "[%02d:%02d:%02d.%03d] [TID %lu] ",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+            (unsigned long)tid);
+        va_start(args, fmt);
+        vfprintf(f2, fmt, args);
+        va_end(args);
+        fprintf(f2, "\n");
+        fclose(f2);
+    }
+
+    if (g_LogLockInit) LeaveCriticalSection(&g_LogLock);
 }
 
 #define LOG0(msg) \
@@ -75,392 +131,987 @@ static void logmsg(const char *fmt, ...)
 #define TRACE() \
     logmsg("%s:%d", __FUNCTION__, __LINE__)
 
-
-/* _beginthreadex */
-
 #define PDU_CALL __stdcall
 #define PDU_API
-#define UNUSED(x)   (void)(x)
-#define PDU_IT_MODULE 1
-
+#define UNUSED(x) (void)(x)
 
 /* =========================================================================
-* PDU Return codes (ISO 22900-2 Table A.2)
-* ====================================================================== */
-#define PDU_STATUS_NOERROR              0x00000000UL //ALLCONFIRMED
-#define PDU_ERR_FCT_FAILED              0x00000001UL
-#define PDU_ERR_COMM_PC_TO_VCI_FAILED   0x00000011UL
-#define PDU_ERR_PDUAPI_NOT_CONSTRUCTED  0x00000020UL
-#define PDU_ERR_INVALID_HANDLE          0x00000060UL
-#define PDU_ERR_MODULE_NOT_CONNECTED    0x000000A3UL
-#define PDU_ERR_COMPARAM_NOT_SUPPORTED  0x00000063UL
-#define PDU_ERR_INVALID_PARAMETERS      0x00000050UL
-#define PDU_ERR_EVENT_QUEUE_EMPTY		0x00000071UL
+ * ISO 22900-2:2009 Section 11.1.1 Abstract Basic Data Types
+ * ========================================================================= */
+typedef pdu_u8   UNUM8;
+typedef pdu_s8   SNUM8;
+typedef pdu_u16  UNUM16;
+typedef pdu_s16  SNUM16;
+typedef pdu_u32  UNUM32;
+typedef pdu_s32  SNUM32;
+typedef char     CHAR8;
 
-#define PDU_HANDLE_UNDEF                0xFFFFFFFF //CONFIRMED
-#define PDU_ID_UNDEF                    0xFFFFFFFE
-
-/* PDU object types */
-#define PDU_OBJT_PROTOCOL               0x8021UL
-#define PDU_OBJT_BUSTYPE                0x8022UL
-#define PDU_OBJT_IO_CTRL                0x8023UL
-#define PDU_OBJT_COMPARAM               0x8024UL
-#define PDU_OBJT_PINTYPE	            0x8025UL
-#define PDU_OBJT_RESOURCE               0x8026UL
-
-/* PDU event types */
-#define PDU_EVT_DATA_AVAILABLE          0x00000801UL
-#define PDU_EVT_DATA_LOST				0x0802UL
-#define PDU_EVT_ERROR                   0x00000100UL
-#define PDU_ERR_FAILED					0x00020000UL
-#define PDU_EVT_MODULE_CONNECT			0x00000200UL
-#define PDU_EVT_MODULE_DISCONNECT		0x00000400UL
-
-/* PDU COPT TYPES - ISO 22900-2 correct values */
-#define PDU_COPT_STARTCOMM				0x8001UL
-#define PDU_COPT_STOPCOMM				0x8002UL
-#define PDU_COPT_UPDATEPARAM			0x8003UL
-#define PDU_COPT_SENDRECV				0x8004UL
-#define PDU_COPT_DELAY					0x8005UL
-#define PDU_COPT_RESTORE_PARAM			0x8006UL
-
-/* PDU STATUS VALUES - ISO 22900-2 */
-#define PDU_COPST_IDLE					0x8010UL
-#define PDU_COPST_EXECUTING				0x8011UL
-#define PDU_COPST_FINISHED				0X8012UL
-#define PDU_COPST_CANCELLED				0x8013UL
-#define PDU_COPST_WAITING				0x8014UL
-#define PDU_CLLST_OFFLINE				0x8050UL
-#define PDU_CLLST_ONLINE				0x8051UL
-#define PDU_CLLST_COMM_STARTED			0x8052UL
-
-#define CP_EcuRespSourceAddress         143UL
-#define CP_TesterSourceAddress          144UL
-#define CP_PhysReqTargetAddr            146UL
-#define CP_PhysRespFormatPriorityType   147UL
-#define CP_FuncRespFormatPriorityType   150UL
-#define CP_FuncRespTargetAddr           151UL
+typedef UNUM32   T_PDU_UINT32;
+typedef UNUM8    T_PDU_UINT8;
+typedef SNUM32   T_PDU_INT32;
+typedef UNUM32   T_PDU_TIMESTAMP;
 
 /* =========================================================================
-* MDI constants (sourced from MDI2.mdi XML)
-* ====================================================================== */
-#define MDI2_MODULE_TYPE_ID             28UL
+ * ISO 22900-2:2009 Annex D Constants & Enumerations
+ * ========================================================================= */
+#define PDU_ID_UNDEF                        0xFFFFFFFEUL
+#define PDU_HANDLE_UNDEF                    0xFFFFFFFFUL
 
-#define RSC_ID_J2190_ON_J1850VPW_2      395UL
-#define RSC_ID_OBD2_ON_J1850VPW_2       1005UL
-#define RSC_ID_OBD2DSC_ON_J1850VPW_2    1027UL
+/* D.1.1 Item type values (T_PDU_IT) */
+typedef enum E_PDU_IT {
+    PDU_IT_IO_UNUM32                = 0x1000,
+    PDU_IT_IO_PROG_VOLTAGE          = 0x1001,
+    PDU_IT_IO_BYTEARRAY             = 0x1002,
+    PDU_IT_IO_FILTER                = 0x1003,
+    PDU_IT_IO_EVENT_QUEUE_PROPERTY  = 0x1004,
+    PDU_IT_RSC_STATUS               = 0x1100,
+    PDU_IT_PARAM                    = 0x1200,
+    PDU_IT_RESULT                   = 0x1300,
+    PDU_IT_STATUS                   = 0x1301,
+    PDU_IT_ERROR                    = 0x1302,
+    PDU_IT_INFO                     = 0x1303,
+    PDU_IT_RSC_ID                   = 0x1400,
+    PDU_IT_RSC_CONFLICT             = 0x1500,
+    PDU_IT_MODULE_ID                = 0x1600,
+    PDU_IT_UNIQUE_RESP_ID_TABLE     = 0x1700,
+    PDU_IT_DEVICE_ID                = 0x1800
+} T_PDU_IT;
 
-#define PROTO_ID_ISO15031_J1850VPW      13UL
-#define PROTO_ID_ISOOB_J1850            14UL
-#define PROTO_ID_J2190_J1850VPW         37UL
+/* D.1.2 ComPrimitive type values (T_PDU_COPT) */
+#define PDU_COPT_STARTCOMM                  0x8001UL
+#define PDU_COPT_STOPCOMM                   0x8002UL
+#define PDU_COPT_UPDATEPARAM                0x8003UL
+#define PDU_COPT_SENDRECV                   0x8004UL
+#define PDU_COPT_DELAY                      0x8005UL
+#define PDU_COPT_RESTORE_PARAM              0x8006UL
 
-#define BUSTYPE_J1850_VPW               11UL
-#define BUSTYPE_J1850_VPW_BAUD          10400UL
+/* D.1.3 Object type values (T_PDU_OBJT) */
+#define PDU_OBJT_PROTOCOL                   0x8021UL
+#define PDU_OBJT_BUSTYPE                    0x8022UL
+#define PDU_OBJT_IO_CTRL                    0x8023UL
+#define PDU_OBJT_COMPARAM                   0x8024UL
+#define PDU_OBJT_PINTYPE                    0x8025UL
+#define PDU_OBJT_RESOURCE                   0x8026UL
 
-// Real BTVX status values
-#define PDU_MODST_AVAIL					0x8063UL
-#define PDU_MODST_READY					0x8060UL
-#define PDU_MODST_NOT_READY				0x8061UL
-#define PDU_MODST_NOT_AVAIL				0x8062UL
+/* D.1.4 Status code values (T_PDU_STATUS) */
+typedef UNUM32 T_PDU_STATUS;
+#define PDU_COPST_IDLE                      0x8010UL
+#define PDU_COPST_EXECUTING                 0x8011UL
+#define PDU_COPST_FINISHED                  0x8012UL
+#define PDU_COPST_CANCELLED                 0x8013UL
+#define PDU_COPST_WAITING                   0x8014UL
 
-/* IoCtl IDs (from MDI2.mdi) */
-#define PDU_IOCTL_RESET                 1UL
-#define PDU_IOCTL_CLEAR_TX_QUEUE        2UL
-#define PDU_IOCTL_SUSPEND_TX_QUEUE      3UL
-#define PDU_IOCTL_RESUME_TX_QUEUE       4UL
-#define PDU_IOCTL_CLEAR_RX_QUEUE        5UL
-#define PDU_IOCTL_READ_VBATT            6UL
-#define PDU_IOCTL_SET_PROG_VOLTAGE      7UL
-#define PDU_IOCTL_READ_PROG_VOLTAGE     8UL
-#define PDU_IOCTL_GENERIC               9UL
-#define PDU_IOCTL_SET_BUFFER_SIZE       10UL
-#define PDU_IOCTL_GET_CABLE_ID          11UL
-#define PDU_IOCTL_START_MSG_FILTER      12UL
-#define PDU_IOCTL_STOP_MSG_FILTER       13UL
-#define PDU_IOCTL_CLEAR_MSG_FILTER      14UL
-#define PDU_IOCTL_SET_EVENT_QUEUE_PROPS 15UL
-#define PDU_IOCTL_SEND_BREAK            16UL
-#define PDU_IOCTL_READ_IGNITION_SENSE   17UL
-#define PDU_IOCTL_CLEAR_TX_PENDING      18UL
+#define PDU_CLLST_OFFLINE                   0x8050UL
+#define PDU_CLLST_ONLINE                    0x8051UL
+#define PDU_CLLST_COMM_STARTED              0x8052UL
+
+#define PDU_MODST_READY                     0x8060UL
+#define PDU_MODST_NOT_READY                 0x8061UL
+#define PDU_MODST_NOT_AVAIL                 0x8062UL
+#define PDU_MODST_AVAIL                     0x8063UL
+
+/* D.1.5 Information event values (T_PDU_INFO) */
+typedef UNUM32 T_PDU_INFO;
+#define PDU_INFO_MODULE_LIST_CHG            0x8070UL
+#define PDU_INFO_RSC_LOCK_CHG               0x8071UL
+#define PDU_INFO_PHYS_COMPARAM_CHG          0x8072UL
+
+/* D.1.6 Resource status values (bit-encoded) */
+#define PDU_RSCST_AVAIL_NOT_IN_USE          0x00000000UL
+#define PDU_RSCST_AVAIL_IN_USE              0x00000001UL
+#define PDU_RSCST_NOT_AVAIL                 0x00000002UL
+#define PDU_RSCST_LOCKED_PARAM              0x00000004UL
+#define PDU_RSCST_LOCKED_TX                 0x00000008UL
+
+/* D.1.7 Resource lock/unlock mask values (bit-encoded) */
+#define PDU_LOCK_COMP_PARAM                 0x00000001UL
+#define PDU_LOCK_TX_QUEUE                   0x00000002UL
+#define PDU_LOCK_MASK_VALID                 0x00000003UL
+
+/* D.1.8 Event callback data values (T_PDU_EVT_DATA) */
+typedef UNUM32 T_PDU_EVT_DATA;
+#define PDU_EVT_DATA_AVAILABLE              0x00000801UL
+#define PDU_EVT_DATA_LOST                   0x00000802UL
+
+/* D.1.10 IOCTL filter types (T_PDU_FILTER) */
+typedef enum E_PDU_FILTER {
+    PDU_FLT_PASS        = 0x00000001,
+    PDU_FLT_BLOCK       = 0x00000002,
+    PDU_FLT_PASS_UUDT   = 0x00000011,
+    PDU_FLT_BLOCK_UUDT  = 0x00000012
+} T_PDU_FILTER;
+
+/* D.1.11 IOCTL event queue mode values (T_PDU_QUEUE_MODE) */
+typedef enum E_PDU_QUEUE_MODE {
+    PDU_QUE_UNLIMITED   = 0x00000000,
+    PDU_QUE_LIMITED     = 0x00000001,
+    PDU_QUE_CIRCULAR    = 0x00000002
+} T_PDU_QUEUE_MODE;
+
+/* D.3 Function return values (T_PDU_ERROR) */
+typedef enum E_PDU_ERROR {
+    PDU_STATUS_NOERROR              = 0x00000000,
+    PDU_ERR_FCT_FAILED              = 0x00000001,
+    PDU_ERR_RESERVED_1              = 0x00000010,
+    PDU_ERR_COMM_PC_TO_VCI_FAILED   = 0x00000011,
+    PDU_ERR_PDUAPI_NOT_CONSTRUCTED  = 0x00000020,
+    PDU_ERR_SHARING_VIOLATION       = 0x00000021,
+    PDU_ERR_RESOURCE_BUSY           = 0x00000030,
+    PDU_ERR_RESOURCE_TABLE_CHANGED  = 0x00000031,
+    PDU_ERR_RESOURCE_ERROR          = 0x00000032,
+    PDU_ERR_CLL_NOT_CONNECTED       = 0x00000040,
+    PDU_ERR_CLL_NOT_STARTED         = 0x00000041,
+    PDU_ERR_INVALID_PARAMETERS      = 0x00000050,
+    PDU_ERR_INVALID_HANDLE          = 0x00000060,
+    PDU_ERR_VALUE_NOT_SUPPORTED     = 0x00000061,
+    PDU_ERR_ID_NOT_SUPPORTED        = 0x00000062,
+    PDU_ERR_COMPARAM_NOT_SUPPORTED  = 0x00000063,
+    PDU_ERR_COMPARAM_LOCKED         = 0x00000064,
+    PDU_ERR_TX_QUEUE_FULL           = 0x00000070,
+    PDU_ERR_EVENT_QUEUE_EMPTY       = 0x00000071,
+    PDU_ERR_VOLTAGE_NOT_SUPPORTED   = 0x00000080,
+    PDU_ERR_MUX_RSC_NOT_SUPPORTED   = 0x00000081,
+    PDU_ERR_CABLE_UNKNOWN           = 0x00000082,
+    PDU_ERR_NO_CABLE_DETECTED       = 0x00000083,
+    PDU_ERR_CLL_CONNECTED           = 0x00000084,
+    PDU_ERR_TEMPPARAM_NOT_ALLOWED   = 0x00000090,
+    PDU_ERR_RSC_LOCKED              = 0x000000A0,
+    PDU_ERR_RSC_LOCKED_BY_OTHER_CLL = 0x000000A1,
+    PDU_ERR_RSC_NOT_LOCKED          = 0x000000A2,
+    PDU_ERR_MODULE_NOT_CONNECTED    = 0x000000A3,
+    PDU_ERR_API_SW_OUT_OF_DATE      = 0x000000A4,
+    PDU_ERR_MODULE_FW_OUT_OF_DATE   = 0x000000A5,
+    PDU_ERR_PIN_NOT_CONNECTED       = 0x000000A6
+} T_PDU_ERROR;
+
+/* D.4 Event error codes (T_PDU_ERR_EVT) */
+typedef UNUM32 T_PDU_ERR_EVT;
+#define PDU_ERR_EVT_NOERROR                 0x00000000UL
+#define PDU_ERR_EVT_FRAME_STRUCT            0x00000100UL
+#define PDU_ERR_EVT_TX_ERROR                0x00000101UL
+#define PDU_ERR_EVT_TESTER_PRESENT_ERROR    0x00000102UL
+#define PDU_ERR_EVT_RX_TIMEOUT              0x00000103UL
+#define PDU_ERR_EVT_RX_ERROR                0x00000104UL
+#define PDU_ERR_EVT_PROT_ERR                0x00000105UL
+#define PDU_ERR_EVT_LOST_COMM_TO_VCI        0x00000106UL
+#define PDU_ERR_EVT_VCI_HARDWARE_FAULT      0x00000107UL
+#define PDU_ERR_EVT_INIT_ERROR              0x00000108UL
+#define PDU_ERR_EVT_RSC_LOCKED              0x00000109UL
+
+/* Annex B.3.2 ComParam class (T_PDU_PC) */
+typedef enum E_PDU_PC {
+    PDU_PC_TIMING           = 1,
+    PDU_PC_INIT             = 2,
+    PDU_PC_COM              = 3,
+    PDU_PC_ERRHDL           = 4,
+    PDU_PC_BUSTYPE          = 5,
+    PDU_PC_UNIQUE_ID        = 6,
+    PDU_PC_TESTER_PRESENT   = 7
+} T_PDU_PC;
+
+/* Annex B.3.3 ComParam data type (T_PDU_PT) */
+typedef enum E_PDU_PT {
+    PDU_PT_UNUM8            = 0x00000101,
+    PDU_PT_SNUM8            = 0x00000102,
+    PDU_PT_UNUM16           = 0x00000103,
+    PDU_PT_SNUM16           = 0x00000104,
+    PDU_PT_UNUM32           = 0x00000105,
+    PDU_PT_SNUM32           = 0x00000106,
+    PDU_PT_BYTEFIELD        = 0x00000107,
+    PDU_PT_STRUCTFIELD      = 0x00000108,
+    PDU_PT_LONGFIELD        = 0x00000109
+} T_PDU_PT;
+
+typedef enum E_PDU_CPST {
+    PDU_CPST_SESSION_TIMING = 0x00000001,
+    PDU_CPST_ACCESS_TIMING  = 0x00000002
+} T_PDU_CPST;
 
 /* =========================================================================
-* J2534 types (minimal � enough for smj2534.dll)
-* ====================================================================== */
-#define J2534_J1850VPW                  0x01UL
-#define J2534_PASS_FILTER               0x01UL
-#define J2534_STATUS_NOERROR            0x00L
-#define J2534_ERR_BUFFER_EMPTY          0x08L
-#define J2534_MAX_DATA_SIZE             4128
+ * MDI2.mdi Object & ComParam IDs
+ * ========================================================================= */
+#define MDI2_MODULE_TYPE_ID                 28UL
 
-/* J2534 IoCtl IDs */
-#define IOCTL_CLEAR_TX_BUFFER           7UL
-#define IOCTL_CLEAR_RX_BUFFER           8UL
-#define IOCTL_CLEAR_MSG_FILTERS         9UL
-#define IOCTL_READ_VBATT                12UL
-#define IOCTL_READ_PROG_VOLTAGE         13UL
-#define IOCTL_SET_CONFIG                5UL
-#define IOCTL_GET_CONFIG                6UL
+#define RSC_ID_J2190_ON_J1850VPW_2          395UL
+#define RSC_ID_OBD2_ON_J1850VPW_2           1005UL
+#define RSC_ID_OBD2DSC_ON_J1850VPW_2        1027UL
 
-/* J2534 RxStatus flags */
-#define TX_MSG_TYPE     0x00000001UL  /* 1 = TX echo, 0 = received from bus */
-#define START_OF_MSG    0x00000002UL
-#define RX_BREAK        0x00000004UL
-#define TX_INDICATION   0x00000008UL
+#define PROTO_ID_ISO15031_J1850VPW          13UL
+#define PROTO_ID_ISOOB_J1850                14UL
+#define PROTO_ID_J2190_J1850VPW             37UL
+
+#define BUSTYPE_J1850_VPW                   11UL
+#define BUSTYPE_J1850_VPW_BAUD              10400UL
+#define PINTYPE_PLUS                        7UL
+#define DLC_PIN_VPW                         2UL
+
+/* ComParam IDs (exact match to MDI2.mdi) */
+#define CP_Baudrate                         1UL
+#define CP_J1850IFRCtrl                     12UL
+#define CP_P2Min                            111UL
+#define CP_P2Max                            112UL
+#define CP_P2Star                           113UL
+#define CP_P3Min                            114UL
+#define CP_P3Max                            115UL
+#define CP_P3Phys                           116UL
+#define CP_CyclicRespTimeout                117UL
+#define CP_Loopback                         118UL
+#define CP_TransmitIndEnable                119UL
+#define CP_StartMsgIndEnable                120UL
+#define CP_TesterPresentHandling            121UL
+#define CP_TesterPresentTime                122UL
+#define CP_TesterPresentMessage             123UL
+#define CP_TesterPresentAddrMode            124UL
+#define CP_TesterPresentFormatCtrl          125UL
+#define CP_TesterPresentReqRsp              126UL
+#define CP_TesterPresentSendType            127UL
+#define CP_TesterPresentExpPosResp          128UL
+#define CP_TesterPresentExpNegResp          129UL
+#define CP_RC21Handling                     130UL
+#define CP_RC21RequestTime                  131UL
+#define CP_RC21CompletionTimeout            132UL
+#define CP_RC23Handling                     133UL
+#define CP_RC23RequestTime                  134UL
+#define CP_RC23CompletionTimeout            135UL
+#define CP_HeaderFormatJ1850                136UL
+#define CP_RC78Handling                     137UL
+#define CP_RC78CompletionTimeout            138UL
+#define CP_RCByteOffset                     139UL
+#define CP_RepeatReqCountApp                140UL
+#define CP_RepeatReqCountTrans              141UL
+#define CP_RequestAddrMode                  142UL
+#define CP_EcuRespSourceAddress             143UL
+#define CP_TesterSourceAddress              144UL
+#define CP_PhysReqFormatPriorityType        145UL
+#define CP_PhysReqTargetAddr                146UL
+#define CP_PhysRespFormatPriorityType       147UL
+#define CP_FuncReqFormatPriorityType        148UL
+#define CP_FuncReqTargetAddr                149UL
+#define CP_FuncRespFormatPriorityType       150UL
+#define CP_FuncRespTargetAddr               151UL
+#define CP_EnableConcatenation              152UL
+#define CP_FillerByte                       153UL
+#define CP_FillerByteHandling               154UL
+#define CP_FillerByteLength                 155UL
+#define CP_SuspendQueueOnError              156UL
+#define CP_EnablePerfTest                   157UL
+#define CP_ChangeSpeedCtrl                  158UL
+#define CP_ChangeSpeedRate                  159UL
+#define CP_ChangeSpeedResCtrl               160UL
+#define CP_ChangeSpeedTxDelay               161UL
+#define CP_ChangeSpeedMessage               162UL
+#define CP_TerminationType                  163UL
+#define CP_ByteCountOffset                  164UL
+#define CP_MessageScheduler                 165UL
+
+/* IoCtl IDs (from MDI2.mdi & ISO 9.5) */
+#define PDU_IOCTL_RESET                     1UL
+#define PDU_IOCTL_CLEAR_TX_QUEUE            2UL
+#define PDU_IOCTL_SUSPEND_TX_QUEUE          3UL
+#define PDU_IOCTL_RESUME_TX_QUEUE           4UL
+#define PDU_IOCTL_CLEAR_RX_QUEUE            5UL
+#define PDU_IOCTL_READ_VBATT                6UL
+#define PDU_IOCTL_SET_PROG_VOLTAGE          7UL
+#define PDU_IOCTL_READ_PROG_VOLTAGE         8UL
+#define PDU_IOCTL_GENERIC                   9UL
+#define PDU_IOCTL_SET_BUFFER_SIZE           10UL
+#define PDU_IOCTL_GET_CABLE_ID              11UL
+#define PDU_IOCTL_START_MSG_FILTER          12UL
+#define PDU_IOCTL_STOP_MSG_FILTER           13UL
+#define PDU_IOCTL_CLEAR_MSG_FILTER          14UL
+#define PDU_IOCTL_SET_EVENT_QUEUE_PROPS     15UL
+#define PDU_IOCTL_SEND_BREAK                16UL
+#define PDU_IOCTL_READ_IGNITION_SENSE       17UL
+#define PDU_IOCTL_CLEAR_TX_PENDING          18UL
+
+/* =========================================================================
+ * ISO 22900-2:2009 Section 11.1.4 Packed API Data Structures
+ * ========================================================================= */
+#pragma pack(push, 1)
+
+/* 11.1.4.2 Generic Item */
+typedef struct {
+    T_PDU_IT ItemType;
+} PDU_ITEM;
+
+/* 11.1.4.3 IOCTL items */
+typedef struct {
+    T_PDU_IT ItemType;
+    void    *pData;
+} PDU_DATA_ITEM;
 
 typedef struct {
-	unsigned long ProtocolID;
-	unsigned long RxStatus;
-	unsigned long TxFlags;
-	unsigned long Timestamp;
-	unsigned long DataSize;
-	unsigned long ExtraDataIndex;
-	unsigned char Data[J2534_MAX_DATA_SIZE];
+    UNUM32 ProgVoltage_mv;
+    UNUM32 PinOnDLC;
+} PDU_IO_PROG_VOLTAGE_DATA;
+
+typedef struct {
+    UNUM32 DataSize;
+    UNUM8 *pData;
+} PDU_IO_BYTEARRAY_DATA;
+
+typedef struct {
+    T_PDU_FILTER FilterType;
+    UNUM32       FilterNumber;
+    UNUM32       FilterCompareSize;
+    UNUM8        FilterMaskMessage[12];
+    UNUM8        FilterPatternMessage[12];
+} PDU_IO_FILTER_DATA;
+
+typedef struct {
+    UNUM32              NumFilterEntries;
+    PDU_IO_FILTER_DATA *pFilterData;
+} PDU_IO_FILTER_LIST;
+
+typedef struct {
+    UNUM32           QueueSize;
+    T_PDU_QUEUE_MODE QueueMode;
+} PDU_IO_EVENT_QUEUE_PROPERTY_DATA;
+
+/* 11.1.4.4 Resource status */
+typedef struct {
+    UNUM32 hMod;
+    UNUM32 ResourceId;
+    UNUM32 ResourceStatus;
+} PDU_RSC_STATUS_DATA;
+
+typedef struct {
+    T_PDU_IT             ItemType;
+    UNUM32               NumEntries;
+    PDU_RSC_STATUS_DATA *pResourceStatusData;
+} PDU_RSC_STATUS_ITEM;
+
+/* Annex B.3.3.1 - B.3.3.3 ComParam complex field structures */
+typedef struct {
+    UNUM32 ParamMaxLen;
+    UNUM32 ParamActLen;
+    UNUM8 *pDataArray;
+} PDU_PARAM_BYTEFIELD_DATA;
+
+typedef struct {
+    T_PDU_CPST ComParamStructType;
+    UNUM32     ParamMaxEntries;
+    UNUM32     ParamActEntries;
+    void      *pStructArray;
+} PDU_PARAM_STRUCTFIELD_DATA;
+
+typedef struct {
+    UNUM16 session;
+    UNUM8  P2Max_high;
+    UNUM8  P2Max_low;
+    UNUM8  P2Star_high;
+    UNUM8  P2Star_low;
+} PDU_PARAM_STRUCT_SESS_TIMING;
+
+typedef struct {
+    UNUM8 P2Min;
+    UNUM8 P2Max;
+    UNUM8 P3Min;
+    UNUM8 P3Max;
+    UNUM8 P4Min;
+    UNUM8 TimingSet;
+} PDU_PARAM_STRUCT_ACCESS_TIMING;
+
+typedef struct {
+    UNUM32  ParamMaxLen;
+    UNUM32  ParamActLen;
+    UNUM32 *pDataArray;
+} PDU_PARAM_LONGFIELD_DATA;
+
+/* 11.1.4.5 ComParam item */
+typedef struct {
+    T_PDU_IT ItemType;
+    UNUM32   ComParamId;
+    T_PDU_PT ComParamDataType;
+    T_PDU_PC ComParamClass;
+    void    *pComParamData;
+} PDU_PARAM_ITEM;
+
+/* 11.1.4.6 Module identification */
+typedef struct {
+    UNUM32       ModuleTypeId;
+    UNUM32       hMod;
+    CHAR8       *pVendorModuleName;
+    CHAR8       *pVendorAdditionalInfo;
+    T_PDU_STATUS ModuleStatus;
+} PDU_MODULE_DATA;
+
+typedef struct {
+    T_PDU_IT         ItemType;
+    UNUM32           NumEntries;
+    PDU_MODULE_DATA *pModuleData;
+} PDU_MODULE_ITEM;
+
+/* Bosch legacy device item */
+typedef struct {
+    UNUM32 hMod;
+    UNUM32 hDev;
+    UNUM32 DeviceStatus;
+} PDU_DEVICE_DATA;
+
+typedef struct {
+    T_PDU_IT         ItemType;
+    UNUM32           NumEntries;
+    PDU_DEVICE_DATA *pDeviceData;
+} PDU_DEVICE_ITEM;
+
+#define PDU_DEVST_AVAIL 0x00000001UL
+
+/* 11.1.4.7 Resource identification */
+typedef struct {
+    UNUM32  hMod;
+    UNUM32  NumIds;
+    UNUM32 *pResourceIdArray;
+} PDU_RSC_ID_ITEM_DATA;
+
+typedef struct {
+    T_PDU_IT              ItemType;
+    UNUM32                NumModules;
+    PDU_RSC_ID_ITEM_DATA *pResourceIdDataArray;
+} PDU_RSC_ID_ITEM;
+
+/* 11.1.4.8 Resource data & pin data */
+typedef struct {
+    UNUM32 DLCPinNumber;
+    UNUM32 DLCPinTypeId;
+} PDU_PIN_DATA;
+
+typedef struct {
+    UNUM32        BusTypeId;
+    UNUM32        ProtocolId;
+    UNUM32        NumPinData;
+    PDU_PIN_DATA *pDLCPinData;
+} PDU_RSC_DATA;
+
+/* 11.1.4.9 Conflicting resources */
+typedef struct {
+    UNUM32 hMod;
+    UNUM32 ResourceId;
+} PDU_RSC_CONFLICT_DATA;
+
+typedef struct {
+    T_PDU_IT               ItemType;
+    UNUM32                 NumEntries;
+    PDU_RSC_CONFLICT_DATA *pRscConflictData;
+} PDU_RSC_CONFLICT_ITEM;
+
+/* 11.1.4.10 Unique Response ID Table */
+typedef struct {
+    UNUM32          UniqueRespIdentifier;
+    UNUM32          NumParamItems;
+    PDU_PARAM_ITEM *pParams;
+} PDU_ECU_UNIQUE_RESP_DATA;
+
+typedef struct {
+    T_PDU_IT                  ItemType;
+    UNUM32                    NumEntries;
+    PDU_ECU_UNIQUE_RESP_DATA *pUniqueData;
+} PDU_UNIQUE_RESP_ID_TABLE_ITEM;
+
+/* 11.1.4.13 Flag data */
+typedef struct {
+    UNUM32 NumFlagBytes;
+    UNUM8 *pFlagData;
+} PDU_FLAG_DATA;
+
+/* 11.1.4.12 Extra result info */
+typedef struct {
+    UNUM32 NumHeaderBytes;
+    UNUM32 NumFooterBytes;
+    UNUM8 *pHeaderBytes;
+    UNUM8 *pFooterBytes;
+} PDU_EXTRA_INFO;
+
+/* 11.1.4.11 Event notification & payloads */
+typedef struct {
+    T_PDU_INFO InfoCode;
+    UNUM32     ExtraInfoData;
+} PDU_INFO_DATA;
+
+typedef struct {
+    T_PDU_ERR_EVT ErrorCodeId;
+    UNUM32        ExtraErrorInfoId;
+} PDU_ERROR_DATA;
+
+typedef struct {
+    PDU_FLAG_DATA   RxFlag;
+    UNUM32          UniqueRespIdentifier;
+    UNUM32          AcceptanceId;
+    PDU_FLAG_DATA   TimestampFlags;
+    UNUM32          TxMsgDoneTimestamp;
+    UNUM32          StartMsgTimestamp;
+    PDU_EXTRA_INFO *pExtraInfo;
+    UNUM32          NumDataBytes;
+    UNUM8          *pDataBytes;
+} PDU_RESULT_DATA;
+
+typedef struct PDU_EVENT_ITEM {
+    T_PDU_IT ItemType;
+    UNUM32   hCop;
+    void    *pCoPTag;
+    UNUM32   Timestamp;
+    void    *pData;
+} PDU_EVENT_ITEM;
+
+/* 11.1.4.14 Version data */
+typedef struct {
+    UNUM32 MVCI_Part1StandardVersion;
+    UNUM32 MVCI_Part2StandardVersion;
+    UNUM32 HwSerialNumber;
+    CHAR8  HwName[64];
+    UNUM32 HwVersion;
+    UNUM32 HwDate;
+    UNUM32 HwInterface;
+    CHAR8  FwName[64];
+    UNUM32 FwVersion;
+    UNUM32 FwDate;
+    CHAR8  VendorName[64];
+    CHAR8  PDUApiSwName[64];
+    UNUM32 PDUApiSwVersion;
+    UNUM32 PDUApiSwDate;
+} PDU_VERSION_DATA;
+
+/* 11.1.4.18 Expected response */
+typedef struct {
+    UNUM32  ResponseType;
+    UNUM32  AcceptanceId;
+    UNUM32  NumMaskPatternBytes;
+    UNUM8  *pMaskData;
+    UNUM8  *pPatternData;
+    UNUM32  NumUniqueRespIds;
+    UNUM32 *pUniqueRespIds;
+} PDU_EXP_RESP_DATA;
+
+/* 11.1.4.17 ComPrimitive control data */
+typedef struct {
+    UNUM32             Time;
+    SNUM32             NumSendCycles;
+    SNUM32             NumReceiveCycles;
+    UNUM32             TempParamUpdate;
+    PDU_FLAG_DATA      TxFlag;
+    UNUM32             NumPossibleExpectedResponses;
+    PDU_EXP_RESP_DATA *pExpectedResponseArray;
+} PDU_COP_CTRL_DATA;
+
+#pragma pack(pop)
+
+/* C89 compile-time ABI layout verification */
+typedef char pdu_chk_filter_sz [(sizeof(PDU_IO_FILTER_DATA) == 0x24) ? 1 : -1];
+typedef char pdu_chk_param_sz  [(sizeof(PDU_PARAM_ITEM)     == 0x14) ? 1 : -1];
+typedef char pdu_chk_event_sz  [(sizeof(PDU_EVENT_ITEM)     == 0x14) ? 1 : -1];
+typedef char pdu_chk_result_sz [(sizeof(PDU_RESULT_DATA)    == 0x2C) ? 1 : -1];
+typedef char pdu_chk_extra_sz  [(sizeof(PDU_EXTRA_INFO)     == 0x10) ? 1 : -1];
+typedef char pdu_chk_copctrl_sz[(sizeof(PDU_COP_CTRL_DATA)  == 0x20) ? 1 : -1];
+typedef char pdu_chk_expresp_sz[(sizeof(PDU_EXP_RESP_DATA)  == 0x1C) ? 1 : -1];
+
+/* 9.4.22 EventCallback prototype */
+typedef void (PDU_CALL *CALLBACKFNC)(
+    T_PDU_EVT_DATA eventType,
+    UNUM32         hMod,
+    UNUM32         hCLL,
+    void          *pCllTag,
+    void          *pAPITag);
+
+/* =========================================================================
+ * SAE J2534-1 Interface Types (for smj2534.dll)
+ * ========================================================================= */
+#define J2534_J1850VPW                      0x01UL
+#define J2534_PASS_FILTER                   0x01UL
+#define J2534_STATUS_NOERROR                0x00L
+#define J2534_ERR_DEVICE_NOT_CONNECTED      0x08L
+#define J2534_ERR_TIMEOUT                   0x09L
+#define J2534_ERR_BUFFER_EMPTY              0x10L
+#define J2534_ERR_DEVICE_IN_USE             0x14L
+#define J2534_MAX_DATA_SIZE                 4128
+
+#define IOCTL_GET_CONFIG                    0x01UL
+#define IOCTL_SET_CONFIG                    0x02UL
+#define IOCTL_READ_VBATT                    0x03UL
+#define IOCTL_FIVE_BAUD_INIT                0x04UL
+#define IOCTL_FAST_INIT                     0x05UL
+#define IOCTL_CLEAR_TX_BUFFER               0x07UL
+#define IOCTL_CLEAR_RX_BUFFER               0x08UL
+#define IOCTL_CLEAR_PERIODIC_MSGS           0x09UL
+#define IOCTL_CLEAR_MSG_FILTERS             0x0AUL
+#define IOCTL_READ_PROG_VOLTAGE             0x0EUL
+
+/* Note: also preserve legacy SM2 READ_VBATT fallback if 0x03 fails */
+#define TX_MSG_TYPE                         0x00000001UL
+#define START_OF_MSG                        0x00000002UL
+#define RX_BREAK                            0x00000004UL
+#define TX_INDICATION                       0x00000008UL
+
+typedef struct {
+    unsigned long ProtocolID;
+    unsigned long RxStatus;
+    unsigned long TxFlags;
+    unsigned long Timestamp;
+    unsigned long DataSize;
+    unsigned long ExtraDataIndex;
+    unsigned char Data[J2534_MAX_DATA_SIZE];
 } PASSTHRU_MSG;
 
 typedef long (PDU_CALL *FN_PassThruOpen)          (void *pName, unsigned long *pDeviceID);
 typedef long (PDU_CALL *FN_PassThruClose)         (unsigned long DeviceID);
 typedef long (PDU_CALL *FN_PassThruConnect)       (unsigned long DeviceID, unsigned long ProtocolID,
-	unsigned long Flags, unsigned long BaudRate,
-	unsigned long *pChannelID);
+                                                   unsigned long Flags, unsigned long BaudRate,
+                                                   unsigned long *pChannelID);
 typedef long (PDU_CALL *FN_PassThruDisconnect)    (unsigned long ChannelID);
 typedef long (PDU_CALL *FN_PassThruReadMsgs)      (unsigned long ChannelID, PASSTHRU_MSG *pMsg,
-	unsigned long *pNumMsgs, unsigned long Timeout);
+                                                   unsigned long *pNumMsgs, unsigned long Timeout);
 typedef long (PDU_CALL *FN_PassThruWriteMsgs)     (unsigned long ChannelID, PASSTHRU_MSG *pMsg,
-	unsigned long *pNumMsgs, unsigned long Timeout);
+                                                   unsigned long *pNumMsgs, unsigned long Timeout);
 typedef long (PDU_CALL *FN_PassThruStartMsgFilter)(unsigned long ChannelID, unsigned long FilterType,
-	PASSTHRU_MSG *pMask, PASSTHRU_MSG *pPattern,
-	PASSTHRU_MSG *pFlowCtrl, unsigned long *pMsgID);
+                                                   PASSTHRU_MSG *pMask, PASSTHRU_MSG *pPattern,
+                                                   PASSTHRU_MSG *pFlowCtrl, unsigned long *pMsgID);
 typedef long (PDU_CALL *FN_PassThruStopMsgFilter) (unsigned long ChannelID, unsigned long MsgID);
 typedef long (PDU_CALL *FN_PassThruIoctl)         (unsigned long ChannelID, unsigned long IoctlID,
-	void *pInput, void *pOutput);
+                                                   void *pInput, void *pOutput);
 typedef long (PDU_CALL *FN_PassThruGetLastError)  (char *pErrorDescription);
 
+/* Forward declaration for deep item cleanup */
+PDU_API T_PDU_ERROR PDU_CALL PDUDestroyItem(PDU_ITEM *pItem);
+static void DestroyItemInternal(PDU_ITEM *pItem);
 
 /* =========================================================================
-* PDU public types
-* ====================================================================== */
-/* Base numeric types */
-typedef uint32_t  UNUM32;
-typedef uint8_t   UNUM8;
-typedef char      CHAR8;
-typedef uint32_t  T_PDU_UINT32;
-typedef uint8_t   T_PDU_UINT8;
-typedef int32_t   T_PDU_INT32;
-typedef UNUM32 T_PDU_TIMESTAMP;
+ * Microsecond Hardware Clock Helper (9.4.31 PDUGetTimestamp)
+ * ========================================================================= */
+static LARGE_INTEGER g_QpcFreq;
+static LARGE_INTEGER g_QpcBase;
+static int           g_QpcInit = 0;
 
+static void Timestamp_Init(void)
+{
+    if (!QueryPerformanceFrequency(&g_QpcFreq) || g_QpcFreq.QuadPart == 0) {
+        g_QpcFreq.QuadPart = 1000;
+    }
+    QueryPerformanceCounter(&g_QpcBase);
+    g_QpcInit = 1;
+}
 
-/* Item type enum */
-typedef enum E_PDU_IT {
-	PDU_IT_IO_UNUM32 = 0x1000,
-	PDU_IT_IO_PROG_VOLTAGE = 0x1001,
-	PDU_IT_IO_BYTEARRAY = 0x1002,
-	PDU_IT_IO_FILTER = 0x1003,
-	PDU_IT_IO_EVENT_QUEUE_PROPERTY = 0x1004,
-	PDU_IT_RSC_STATUS = 0x1100,
-	PDU_IT_PARAM = 0x1200,
-	PDU_IT_RESULT = 0x1300,
-	PDU_IT_STATUS = 0x1301,
-	PDU_IT_ERROR = 0x1302,
-	PDU_IT_INFO = 0x1303,
-	PDU_IT_RSC_ID = 0x1400,
-	PDU_IT_RSC_CONFLICT = 0x1500,
-	PDU_IT_MODULE_ID = 0x1600,
-	PDU_IT_UNIQUE_RESP_ID_TABLE = 0x1700
-} T_PDU_IT;
+static void Timestamp_Reset(void)
+{
+    QueryPerformanceCounter(&g_QpcBase);
+}
 
-typedef enum E_PDU_ERROR {
-	PDU_ERR_RESERVED_1 = 0x00000010, /* Reserved by ISO 22900-2 */
-	PDU_ERR_SHARING_VIOLATION = 0x00000021, /* A PDUDestruct was not called before another PDUConstruct */
-	PDU_ERR_RESOURCE_BUSY = 0x00000030, /* The requested resource is already in use */
-	PDU_ERR_RESOURCE_TABLE_CHANGED = 0x00000031, /* Not used by the D-PDU API */
-	PDU_ERR_RESOURCE_ERROR = 0x00000032, /* Not used by the D-PDU API */
-	PDU_ERR_CLL_NOT_CONNECTED = 0x00000040, /* The ComLogicalLink cannot be in the PDU_CLLST_OFFLINE state */
-	PDU_ERR_CLL_NOT_STARTED = 0x00000041, /* The ComLogicalLink must be in PDU_CLLST_COMM_STARTED state */
-	PDU_ERR_VALUE_NOT_SUPPORTED = 0x00000061, /* One of the option values in PDUConstruct is invalid */
-	PDU_ERR_ID_NOT_SUPPORTED = 0x00000062, /* IOCTL command id not supported */
-	PDU_ERR_COMPARAM_LOCKED = 0x00000064, /* Physical ComParam locked by another ComLogicalLink */
-	PDU_ERR_TX_QUEUE_FULL = 0x00000070, /* ComLogicalLink transmit queue is full */
-	PDU_ERR_VOLTAGE_NOT_SUPPORTED = 0x00000080, /* Voltage value not supported by MVCI protocol module */
-	PDU_ERR_MUX_RSC_NOT_SUPPORTED = 0x00000081, /* Pin/resource not supported by MVCI protocol module */
-	PDU_ERR_CABLE_UNKNOWN = 0x00000082, /* Cable attached is of unknown type */
-	PDU_ERR_NO_CABLE_DETECTED = 0x00000083, /* No cable detected by MVCI protocol module */
-	PDU_ERR_CLL_CONNECTED = 0x00000084, /* ComLogicalLink already in PDU_CLLST_ONLINE state */
-	PDU_ERR_TEMPPARAM_NOT_ALLOWED = 0x00000090, /* Physical ComParams cannot be changed as temporary ComParam */
-	PDU_ERR_RSC_LOCKED = 0x000000A0, /* The resource is already locked */
-	PDU_ERR_RSC_LOCKED_BY_OTHER_CLL = 0x000000A1, /* Resource locked by another ComLogicalLink */
-	PDU_ERR_RSC_NOT_LOCKED = 0x000000A2, /* Resource already in unlocked state */
-	PDU_ERR_API_SW_OUT_OF_DATE = 0x000000A4, /* API software older than MVCI protocol module software */
-	PDU_ERR_MODULE_FW_OUT_OF_DATE = 0x000000A5, /* MVCI protocol module software older than API software */
-	PDU_ERR_PIN_NOT_CONNECTED = 0x000000A6  /* Requested pin not routed by supported cable */
-} T_PDU_ERROR;
+static pdu_u64 GetTimestampUs64(void)
+{
+    LARGE_INTEGER now;
+    pdu_u64 delta;
+    if (!g_QpcInit) Timestamp_Init();
+    if (!QueryPerformanceCounter(&now)) {
+        return (pdu_u64)GetTickCount() * ((pdu_u64)1000);
+    }
+    delta = (pdu_u64)(now.QuadPart - g_QpcBase.QuadPart);
+    return (delta * ((pdu_u64)1000000)) / (pdu_u64)g_QpcFreq.QuadPart;
+}
 
-/* Base item - used for PDUDestroyItem casting */
-typedef struct {
-	T_PDU_IT ItemType;
-} PDU_ITEM;
+static UNUM32 GetTimestampUs(void)
+{
+    return (UNUM32)(GetTimestampUs64() & 0xFFFFFFFFUL);
+}
+
+/* =========================================================================
+ * Dynamic Event Queue (Supports Unlimited, Limited, Circular + Edge Trigger)
+ * ========================================================================= */
+typedef struct EvtNode {
+    PDU_EVENT_ITEM *ev;
+    struct EvtNode *next;
+} EvtNode;
 
 typedef struct {
-	T_PDU_IT ItemType;
-	void    *pData;
-} PDU_DATA_ITEM;
+    EvtNode          *head;
+    EvtNode          *tail;
+    UNUM32            count;
+    UNUM32            maxSize;
+    T_PDU_QUEUE_MODE  mode;
+    CRITICAL_SECTION  lock;
+    int               initialized;
+} EventQueue;
+
+static void evq_init(EventQueue *q)
+{
+    q->head = NULL;
+    q->tail = NULL;
+    q->count = 0;
+    q->maxSize = 10000;
+    q->mode = PDU_QUE_UNLIMITED;
+    InitializeCriticalSection(&q->lock);
+    q->initialized = 1;
+}
+
+static void evq_clear(EventQueue *q)
+{
+    EvtNode *cur;
+    EvtNode *nxt;
+    if (!q || !q->initialized) return;
+    EnterCriticalSection(&q->lock);
+    cur = q->head;
+    q->head = NULL;
+    q->tail = NULL;
+    q->count = 0;
+    LeaveCriticalSection(&q->lock);
+
+    while (cur) {
+        nxt = cur->next;
+        if (cur->ev) DestroyItemInternal((PDU_ITEM *)cur->ev);
+        free(cur);
+        cur = nxt;
+    }
+}
+
+static void evq_destroy(EventQueue *q)
+{
+    if (!q || !q->initialized) return;
+    evq_clear(q);
+    DeleteCriticalSection(&q->lock);
+    q->initialized = 0;
+}
+
+/*
+ * Pushes an event item onto q.
+ * Sets *pWasEmpty = 1 if queue transitioned empty -> non-empty (9.4.22 NOTE 1).
+ * Sets *pDataLost = 1 if queue overflowed in Limited/Circular mode (9.5.16).
+ * Returns 1 if item is stored, 0 if discarded (caller frees ev if 0).
+ */
+static int evq_push_ex(EventQueue *q, PDU_EVENT_ITEM *ev, int *pWasEmpty, int *pDataLost)
+{
+    EvtNode *node;
+    PDU_EVENT_ITEM *dropped = NULL;
+
+    if (pWasEmpty) *pWasEmpty = 0;
+    if (pDataLost) *pDataLost = 0;
+    if (!q || !q->initialized || !ev) return 0;
+
+    node = (EvtNode *)calloc(1, sizeof(EvtNode));
+    if (!node) return 0;
+    node->ev = ev;
+
+    EnterCriticalSection(&q->lock);
+    if (q->mode != PDU_QUE_UNLIMITED && q->maxSize > 0 && q->count >= q->maxSize) {
+        if (pDataLost) *pDataLost = 1;
+        if (q->mode == PDU_QUE_LIMITED) {
+            LeaveCriticalSection(&q->lock);
+            free(node);
+            return 0;
+        }
+        /* PDU_QUE_CIRCULAR: drop oldest */
+        if (q->head) {
+            EvtNode *old = q->head;
+            q->head = old->next;
+            if (!q->head) q->tail = NULL;
+            q->count--;
+            dropped = old->ev;
+            free(old);
+        }
+    }
+
+    if (q->count == 0) {
+        if (pWasEmpty) *pWasEmpty = 1;
+        q->head = node;
+        q->tail = node;
+    } else {
+        q->tail->next = node;
+        q->tail = node;
+    }
+    q->count++;
+    LeaveCriticalSection(&q->lock);
+
+    if (dropped) {
+        DestroyItemInternal((PDU_ITEM *)dropped);
+    }
+    return 1;
+}
+
+static PDU_EVENT_ITEM *evq_pop(EventQueue *q)
+{
+    PDU_EVENT_ITEM *ev = NULL;
+    EvtNode *node;
+    if (!q || !q->initialized) return NULL;
+
+    EnterCriticalSection(&q->lock);
+    node = q->head;
+    if (node) {
+        q->head = node->next;
+        if (!q->head) q->tail = NULL;
+        q->count--;
+        ev = node->ev;
+    }
+    LeaveCriticalSection(&q->lock);
+
+    if (node) free(node);
+    return ev;
+}
+
+static int evq_is_empty(EventQueue *q)
+{
+    int empty;
+    if (!q || !q->initialized) return 1;
+    EnterCriticalSection(&q->lock);
+    empty = (q->count == 0);
+    LeaveCriticalSection(&q->lock);
+    return empty;
+}
+
+/* =========================================================================
+ * Static MDF Catalog (strictly matching MDI2.mdi)
+ * ========================================================================= */
+typedef struct {
+    UNUM32      ResourceId;
+    UNUM32      ProtocolId;
+    UNUM32      BusTypeId;
+    UNUM32      DLCPinNumber;
+    UNUM32      DLCPinTypeId;
+    const char *ShortName;
+} MDF_RESOURCE_DEF;
+
+static const MDF_RESOURCE_DEF g_Resources[] = {
+    { RSC_ID_J2190_ON_J1850VPW_2,   PROTO_ID_J2190_J1850VPW,    BUSTYPE_J1850_VPW, DLC_PIN_VPW, PINTYPE_PLUS, "RSC_ID_J2190_ON_J1850VPW_2" },
+    { RSC_ID_OBD2_ON_J1850VPW_2,    PROTO_ID_ISO15031_J1850VPW, BUSTYPE_J1850_VPW, DLC_PIN_VPW, PINTYPE_PLUS, "RSC_ID_OBD2_ON_J1850VPW_2" },
+    { RSC_ID_OBD2DSC_ON_J1850VPW_2, PROTO_ID_ISOOB_J1850,       BUSTYPE_J1850_VPW, DLC_PIN_VPW, PINTYPE_PLUS, "RSC_ID_OBD2DSC_ON_J1850VPW_2" }
+};
+#define NUM_RESOURCES 3
 
 typedef struct {
-	UNUM32 DataSize; 
-	UNUM8 *pData;
-	/* number of bytes in the data array */ /* pointer to the data array */
-} PDU_IO_BYTEARRAY_DATA;
+    UNUM32      ComParamId;
+    const char *ShortName;
+    const char *AltShortName;
+    T_PDU_PT    DataType;
+    T_PDU_PC    ParamClass;
+    UNUM32      DefaultU32;
+    UNUM32      ByteMaxLen;
+    UNUM32      ByteActLen;
+    UNUM8       DefaultByte0;
+} MDF_COMPARAM_DEF;
+
+static const MDF_COMPARAM_DEF g_ComParamDefs[] = {
+    /* BusType physical ComParams (PDU_PC_BUSTYPE = 5) */
+    { CP_Baudrate,                    "CP_Baudrate",                  NULL,                             PDU_PT_UNUM32,    PDU_PC_BUSTYPE,        10400UL,    0, 0, 0 },
+    { CP_J1850IFRCtrl,                "CP_J1850IFRCtrl",              NULL,                             PDU_PT_UNUM32,    PDU_PC_BUSTYPE,        0UL,        0, 0, 0 },
+    { CP_Loopback,                    "CP_Loopback",                  NULL,                             PDU_PT_UNUM32,    PDU_PC_BUSTYPE,        0UL,        0, 0, 0 },
+    { CP_TransmitIndEnable,           "CP_TransmitIndEnable",         NULL,                             PDU_PT_UNUM32,    PDU_PC_BUSTYPE,        0UL,        0, 0, 0 },
+    { CP_StartMsgIndEnable,           "CP_StartMsgIndEnable",         NULL,                             PDU_PT_UNUM32,    PDU_PC_BUSTYPE,        0UL,        0, 0, 0 },
+    { CP_TerminationType,             "CP_TerminationType",           NULL,                             PDU_PT_UNUM32,    PDU_PC_BUSTYPE,        0UL,        0, 0, 0 },
+
+    /* Timing ComParams (PDU_PC_TIMING = 1) */
+    { CP_P2Min,                       "CP_P2Min",                     NULL,                             PDU_PT_UNUM32,    PDU_PC_TIMING,         0UL,        0, 0, 0 },
+    { CP_P2Max,                       "CP_P2Max",                     NULL,                             PDU_PT_UNUM32,    PDU_PC_TIMING,         100000UL,   0, 0, 0 },
+    { CP_P2Star,                      "CP_P2Star",                    NULL,                             PDU_PT_UNUM32,    PDU_PC_TIMING,         5000000UL,  0, 0, 0 },
+    { CP_P3Min,                       "CP_P3Min",                     NULL,                             PDU_PT_UNUM32,    PDU_PC_TIMING,         55000UL,    0, 0, 0 },
+    { CP_P3Max,                       "CP_P3Max",                     NULL,                             PDU_PT_UNUM32,    PDU_PC_TIMING,         5000000UL,  0, 0, 0 },
+    { CP_P3Phys,                      "CP_P3Phys",                    NULL,                             PDU_PT_UNUM32,    PDU_PC_TIMING,         55000UL,    0, 0, 0 },
+    { CP_CyclicRespTimeout,           "CP_CyclicRespTimeout",         NULL,                             PDU_PT_UNUM32,    PDU_PC_TIMING,         0UL,        0, 0, 0 },
+
+    /* Tester Present ComParams (PDU_PC_TESTER_PRESENT = 7) */
+    { CP_TesterPresentHandling,       "CP_TesterPresentHandling",     NULL,                             PDU_PT_UNUM32,    PDU_PC_TESTER_PRESENT, 0UL,        0, 0, 0 },
+    { CP_TesterPresentTime,           "CP_TesterPresentTime",         NULL,                             PDU_PT_UNUM32,    PDU_PC_TESTER_PRESENT, 3000000UL,  0, 0, 0 },
+    { CP_TesterPresentMessage,        "CP_TesterPresentMessage",      NULL,                             PDU_PT_BYTEFIELD, PDU_PC_TESTER_PRESENT, 0UL,       12, 1, 0x3F },
+    { CP_TesterPresentAddrMode,       "CP_TesterPresentAddrMode",     NULL,                             PDU_PT_UNUM32,    PDU_PC_TESTER_PRESENT, 0UL,        0, 0, 0 },
+    { CP_TesterPresentFormatCtrl,     "CP_TesterPresentFormatCtrl",   NULL,                             PDU_PT_UNUM32,    PDU_PC_TESTER_PRESENT, 0UL,        0, 0, 0 },
+    { CP_TesterPresentReqRsp,         "CP_TesterPresentReqRsp",       NULL,                             PDU_PT_UNUM32,    PDU_PC_TESTER_PRESENT, 0UL,        0, 0, 0 },
+    { CP_TesterPresentSendType,       "CP_TesterPresentSendType",     NULL,                             PDU_PT_UNUM32,    PDU_PC_TESTER_PRESENT, 0UL,        0, 0, 0 },
+    { CP_TesterPresentExpPosResp,     "CP_TesterPresentExpPosResp",   NULL,                             PDU_PT_BYTEFIELD, PDU_PC_TESTER_PRESENT, 0UL,       12, 0, 0 },
+    { CP_TesterPresentExpNegResp,     "CP_TesterPresentExpNegResp",   NULL,                             PDU_PT_BYTEFIELD, PDU_PC_TESTER_PRESENT, 0UL,       12, 0, 0 },
+
+    /* Error Handling ComParams (PDU_PC_ERRHDL = 4) */
+    { CP_RC21Handling,                "CP_RC21Handling",              NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC21RequestTime,             "CP_RC21RequestTime",           NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC21CompletionTimeout,       "CP_RC21CompletionTimeout",     NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC23Handling,                "CP_RC23Handling",              NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC23RequestTime,             "CP_RC23RequestTime",           NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC23CompletionTimeout,       "CP_RC23CompletionTimeout",     NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC78Handling,                "CP_RC78Handling",              NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC78CompletionTimeout,       "CP_RC78CompletionTimeout",     NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         25000000UL, 0, 0, 0 },
+    { CP_RCByteOffset,                "CP_RCByteOffset",              NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0xFFFFFFFFUL,0,0, 0 },
+    { CP_RepeatReqCountApp,           "CP_RepeatReqCountApp",         NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RepeatReqCountTrans,         "CP_RepeatReqCountTrans",       NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_SuspendQueueOnError,         "CP_SuspendQueueOnError",       NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+
+    /* General ECU Communication ComParams (PDU_PC_COM = 3) */
+    { CP_HeaderFormatJ1850,           "CP_HeaderFormatJ1850",         NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            3UL,        0, 0, 0 },
+    { CP_RequestAddrMode,             "CP_RequestAddrMode",           NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            2UL,        0, 0, 0 },
+    { CP_TesterSourceAddress,         "CP_TesterSourceAddr",          "CP_TesterSourceAddress",         PDU_PT_UNUM32,    PDU_PC_COM,            0xF1UL,     0, 0, 0 },
+    { CP_PhysReqFormatPriorityType,   "CP_PhysReqFormatPrioType",     "CP_PhysReqFormatPriorityType",   PDU_PT_UNUM32,    PDU_PC_COM,            0x6CUL,     0, 0, 0 },
+    { CP_PhysReqTargetAddr,           "CP_PhysReqTargetAddr",         NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0x10UL,     0, 0, 0 },
+    { CP_FuncReqFormatPriorityType,   "CP_FuncReqFormatPrioType",     "CP_FuncReqFormatPriorityType",   PDU_PT_UNUM32,    PDU_PC_COM,            0x68UL,     0, 0, 0 },
+    { CP_FuncReqTargetAddr,           "CP_FuncReqTargetAddr",         NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0x6AUL,     0, 0, 0 },
+    { CP_EnableConcatenation,         "CP_EnableConcatenation",       NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_FillerByte,                  "CP_FillerByte",                NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_FillerByteHandling,          "CP_FillerByteHandling",        NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_FillerByteLength,            "CP_FillerByteLength",          NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_EnablePerfTest,              "CP_EnablePerfTest",            NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_ChangeSpeedCtrl,             "CP_ChangeSpeedCtrl",           NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_ChangeSpeedRate,             "CP_ChangeSpeedRate",           NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_ChangeSpeedResCtrl,          "CP_ChangeSpeedResCtrl",        NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_ChangeSpeedTxDelay,          "CP_ChangeSpeedTxDelay",        NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_ChangeSpeedMessage,          "CP_ChangeSpeedMessage",        NULL,                             PDU_PT_BYTEFIELD, PDU_PC_COM,            0UL,       12, 0, 0 },
+    { CP_ByteCountOffset,             "CP_ByteCountOffset",           NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+    { CP_MessageScheduler,            "CP_MessageScheduler",          NULL,                             PDU_PT_UNUM32,    PDU_PC_COM,            0UL,        0, 0, 0 },
+
+    /* Unique Response ID ComParams (Table 67 — PDU_PC_UNIQUE_ID = 6) */
+    { CP_EcuRespSourceAddress,        "CP_EcuRespSourceAddr",         "CP_EcuRespSourceAddress",        PDU_PT_UNUM32,    PDU_PC_UNIQUE_ID,      0x10UL,     0, 0, 0 },
+    { CP_PhysRespFormatPriorityType,  "CP_PhysRespFormatPrioType",    "CP_PhysRespFormatPriorityType",  PDU_PT_UNUM32,    PDU_PC_UNIQUE_ID,      0x6CUL,     0, 0, 0 },
+    { CP_FuncRespFormatPriorityType,  "CP_FuncRespFormatPrioType",    "CP_FuncRespFormatPriorityType",  PDU_PT_UNUM32,    PDU_PC_UNIQUE_ID,      0x48UL,     0, 0, 0 },
+    { CP_FuncRespTargetAddr,          "CP_FuncRespTargetAddr",        NULL,                             PDU_PT_UNUM32,    PDU_PC_UNIQUE_ID,      0x6BUL,     0, 0, 0 }
+};
+#define NUM_COMPARAM_DEFS (sizeof(g_ComParamDefs) / sizeof(g_ComParamDefs[0]))
+
+static const MDF_COMPARAM_DEF *FindComParamDef(UNUM32 paramId)
+{
+    size_t i;
+    for (i = 0; i < NUM_COMPARAM_DEFS; i++) {
+        if (g_ComParamDefs[i].ComParamId == paramId) {
+            return &g_ComParamDefs[i];
+        }
+    }
+    return NULL;
+}
+
+static int IsUridParamId(UNUM32 paramId)
+{
+    return (paramId == CP_EcuRespSourceAddress ||
+            paramId == CP_PhysRespFormatPriorityType ||
+            paramId == CP_FuncRespFormatPriorityType ||
+            paramId == CP_FuncRespTargetAddr);
+}
+
+/* =========================================================================
+ * Internal ComParam, URID & ComPrimitive State Structures
+ * ========================================================================= */
+#define MAX_CONNECTIONS       16
+#define MAX_COPS_PER_CLL      32
+#define FINISHED_COP_RING_SZ  64
 
 typedef struct {
-	UNUM32 ProgVoltage_mv; 
-	UNUM32 PinOnDLC;
-	/* programming voltage in mV */ /* pin number on Data Link Connector */
-} PDU_IO_PROG_VOLTAGE_DATA;
-
-// 1. Define the filter type enum FIRST
-typedef enum {
-	PDU_FLT_PASS = 0x00000001,
-	PDU_FLT_BLOCK = 0x00000002,
-	PDU_FLT_PASS_UUDT = 0x00000011,
-	PDU_FLT_BLOCK_UUDT = 0x00000012
-} T_PDU_FILTER;
-
-// 2. Filter entry struct
-typedef struct {
-	T_PDU_FILTER FilterType;
-	UNUM32       FilterNumber;
-	UNUM32       FilterCompareSize;
-	UNUM8        FilterMaskMessage[12];
-	UNUM8        FilterPatternMessage[12];
-} PDU_IO_FILTER_DATA;
-
-#include <assert.h>
-static_assert(sizeof(PDU_IO_FILTER_DATA) == 0x24,
-	"PDU_IO_FILTER_DATA must be 36 bytes");
-
-
-// 3. Filter list struct
-typedef struct {
-	UNUM32 NumFilterEntries;
-	PDU_IO_FILTER_DATA *pFilterData;
-} PDU_IO_FILTER_LIST;
-
-#pragma pack(push, 4)
-
-/* Per-module data row - spec 11.1.4.6 */
-typedef struct {
-	UNUM32        ModuleTypeId;
-	UNUM32        hMod;
-	CHAR8        *pVendorModuleName;
-	CHAR8        *pVendorAdditionalInfo;
-	T_PDU_UINT32  ModuleStatus;
-} PDU_MODULE_DATA;
+    PDU_PARAM_ITEM Items[NUM_COMPARAM_DEFS];
+} CP_BUFFER;
 
 typedef struct {
-	T_PDU_UINT32 hMod;
-	T_PDU_UINT32 hDev;
-	T_PDU_UINT32 DeviceStatus;
-} PDU_DEVICE_DATA;
-
-#define PDU_DEVST_AVAIL  0x00000001
-
-typedef struct {
-	T_PDU_UINT32 BusTypeId;
-	T_PDU_UINT32 ProtocolId;
-	T_PDU_UINT32 NumPinData;
-	void        *pPinData;
-} PDU_RSC_DATA;
-
-typedef struct {
-	int constructed;
-
-	int numModules;
-	PDU_MODULE_DATA modules[4];
-
-	int numDevices;
-	PDU_DEVICE_DATA devices[4];
-
-	int numResources;
-	struct {
-		T_PDU_UINT32 ResourceId;
-		T_PDU_UINT32 ProtocolId;
-		T_PDU_UINT32 BusTypeId;
-		const char  *ShortName;
-	} resources[8];
-
-	int nextCLL;
-
-	char optionStr[128];
-	void* apiTag;
-
-} PDU_CONTEXT;
-
-static PDU_CONTEXT gPdu;
+    UNUM32 P2MaxUs;
+    UNUM32 P3MinUs;
+    UNUM32 CyclicRespTimeoutUs;
+    UNUM32 HeaderFormatJ1850;
+    UNUM32 RequestAddrMode;
+    UNUM8  TesterSrcAddr;
+    UNUM8  PhysReqHdr;
+    UNUM8  PhysReqTgt;
+    UNUM8  FuncReqHdr;
+    UNUM8  FuncReqTgt;
+    UNUM32 Loopback;
+    UNUM32 TransmitIndEnable;
+} CP_SNAPSHOT;
 
 typedef struct {
-	T_PDU_IT         ItemType;
-	UNUM32           NumEntries;
-	PDU_MODULE_DATA *pModuleData;
-} PDU_MODULE_ITEM;
-
-typedef struct {
-	T_PDU_IT         ItemType;
-	UNUM32           NumEntries;
-	PDU_DEVICE_DATA *pDeviceData;
-} PDU_DEVICE_ITEM;
-
-/* Flag data */
-typedef struct {
-	UNUM32  NumFlagBytes;
-	UNUM8  *pFlagData;
-} PDU_FLAG_DATA;
-
-typedef struct {
-	T_PDU_UINT32   ResponseType;
-	T_PDU_UINT32   AcceptanceId;
-	T_PDU_UINT32   NumMaskPatternBytes;
-	T_PDU_UINT8   *pMaskData;
-	T_PDU_UINT8   *pPatternData;
-	T_PDU_UINT32   NumUniqueRespIds;
-	T_PDU_UINT32  *pUniqueRespIds;
-} PDU_EXP_RESP_DATA;
-
-typedef struct {
-	T_PDU_UINT32       Time;
-	T_PDU_INT32        NumSendCycles;
-	T_PDU_INT32        NumReceiveCycles;
-	T_PDU_UINT32       TempParamUpdate;
-	T_PDU_UINT32       TxFlagNumBytes;
-	T_PDU_UINT8       *pTxFlagData;
-	T_PDU_UINT32       NumPossibleExpectedResponses;
-	PDU_EXP_RESP_DATA *pExpectedResponseArray;
-} PDU_COP_CTRL_DATA;
-
-typedef struct {
-	T_PDU_UINT32 hRes;                 /* Resource handle */
-	T_PDU_UINT32 ResourceTypeId;       /* e.g., VPW = 1 */
-	char         ResourceName[64];     /* "VPW Channel" */
-} PDU_RESOURCE_ITEM;
-
-typedef struct {
-	T_PDU_UINT32 ResourceId;
-	T_PDU_UINT32 ResourceStatus;
-} PDU_RSC_STATUS_DATA;
-
-typedef struct {
-	T_PDU_UINT32 ParamId;
-	T_PDU_UINT32 ParamType;
-	union {
-		T_PDU_UINT32 ParamValueUint32;
-		struct { T_PDU_UINT32 NumByteValues; T_PDU_UINT8 *pByteValues; } Bytes;
-	} ParamValue;
-} PDU_COM_PARAM;
-
-typedef struct {
-	T_PDU_UINT32 UniqueRespIdentifier;  // Tech2Win's opaque ID
-	UNUM8        ExpectedSrcAddr;       // ECU addr from CP_EcuRespSourceAddress
-	UNUM8        ExpectedHdrByte;       // from CP_FuncRespFormatPriorityType
-	UNUM8        ExpectedTargetAddr;    // from CP_FuncRespTargetAddr
-	int          IsCatchAll;
+    UNUM32 UniqueRespIdentifier;
+    UNUM8  FuncRespHdr;
+    UNUM8  FuncRespTgt;
+    UNUM8  PhysRespHdr;
+    UNUM8  EcuSrcAddr;
+    int    HasFuncHdr;
+    int    HasFuncTgt;
+    int    HasPhysHdr;
+    int    HasSrcAddr;
+    int    IsCatchAll;
 } VPW_URID_ENTRY;
 
 typedef struct {
@@ -468,3438 +1119,4692 @@ typedef struct {
     VPW_URID_ENTRY *pEntries;
 } VPW_URID_TABLE;
 
-/* =========================================================================
-* ComParam Data Types (ISO 22900-2)
-* ========================================================================= */
-
-/* ComParam data type enum (T_PDU_PT) */
-typedef enum E_PDU_PT {
-	PDU_PT_UNUM8 = 0x00000101,
-	PDU_PT_SNUM8 = 0x00000102,
-	PDU_PT_UNUM16 = 0x00000103,
-	PDU_PT_SNUM16 = 0x00000104,
-	PDU_PT_UNUM32 = 0x00000105,   /* <-- VPW uses this one */
-	PDU_PT_SNUM32 = 0x00000106,
-	PDU_PT_BYTEFIELD = 0x00000107,
-	PDU_PT_STRUCTFIELD = 0x00000108,
-	PDU_PT_LONGFIELD = 0x00000109
-} T_PDU_PT;
-
-/* ComParam class enum (T_PDU_PC) */
-typedef enum E_PDU_PC {
-	PDU_PC_PROTOCOL = 0x00000001,   /* <-- VPW uses this */
-	PDU_PC_BUSTYPE = 0x00000002,   /* <-- CP_Baudrate uses this */
-	PDU_PC_UNIQUE_ID = 0x00000003
-} T_PDU_PC;
-
-/* ComParam struct type enum (T_PDU_CPST) */
-typedef enum E_PDU_CPST {
-	PDU_CPST_SESSION_TIMING = 0x00000001,
-	PDU_CPST_ACCESS_TIMING = 0x00000002
-} T_PDU_CPST;
-
-/* Optional ComParam data structures (not used for VPW but required by spec) */
 typedef struct {
-	UNUM32 ParamMaxLen;
-	UNUM32 ParamActLen;
-	UNUM8 *pDataArray;
-} PDU_PARAM_BYTEFIELD_DATA;
+    int                InUse;
+    UNUM32             hCoP;
+    UNUM32             CoPType;
+    T_PDU_STATUS       State;
+    void              *pCoPTag;
+
+    UNUM32             CoPDataSize;
+    UNUM8             *pCoPData;
+
+    UNUM32             TimeMs;
+    SNUM32             NumSendCycles;
+    SNUM32             NumReceiveCycles;
+    UNUM32             TempParamUpdate;
+    UNUM8              TxFlagBytes[4];
+    int                EnableExtraInfo;
+
+    UNUM32             NumExpResp;
+    PDU_EXP_RESP_DATA *pExpResp;
+
+    CP_SNAPSHOT        Snap;
+
+    SNUM32             SendCyclesDone;
+    SNUM32             RecvCount;
+    int                WaitingForRx;
+    int                InRecvOnlyMode;
+    pdu_u64            RxDeadlineUs;
+    pdu_u64            NextActionUs;
+    UNUM32             TxMsgDoneTimestampUs;
+} COP_SLOT;
 
 typedef struct {
-	T_PDU_CPST ComParamStructType;
-	UNUM32     ParamMaxEntries;
-	UNUM32     ParamActEntries;
-	void      *pStructArray;
-} PDU_PARAM_STRUCTFIELD_DATA;
+    UNUM32       hCoP;
+    T_PDU_STATUS FinalState;
+} FINISHED_COP_INFO;
 
 typedef struct {
-	UNUM32  ParamMaxLen;
-	UNUM32  ParamActLen;
-	UNUM32 *pDataArray;
-} PDU_PARAM_LONGFIELD_DATA;
+    int                            InUse;
+    UNUM32                         hCLL;
+    UNUM32                         hMod;
+    UNUM32                         ResourceId;
+    UNUM32                         ProtocolId;
+    UNUM32                         BusTypeId;
+    void                          *pCllTag;
 
-/* =========================================================================
-* PDU_PARAM_ITEM (used by PDUSetComParam / PDUGetComParam)
-* ========================================================================= */
-typedef struct {
-	T_PDU_IT  ItemType;         /* Always PDU_IT_PARAM */
-	UNUM32    ComParamId;       /* CP_* ID */
-	T_PDU_PT  ComParamDataType; /* Always PDU_PT_UNUM32 for VPW */
-	T_PDU_PC  ComParamClass;    /* Usually PDU_PC_PROTOCOL */
-	void     *pComParamData;    /* -> UNUM32 value */
-} PDU_PARAM_ITEM;
+    int                            RawMode;
+    int                            ChecksumMode;
+    int                            SuppressExecuting;
 
-typedef struct {
-	UNUM32 UniqueRespIdentifier;
-	UNUM32 NumParamItems;
-	PDU_PARAM_ITEM *pParams;
-} PDU_ECU_UNIQUE_RESP_DATA;
+    T_PDU_STATUS                   CllState;
+    CALLBACKFNC                    EventCallback;
+    EventQueue                     EvtQ;
+    UNUM32                         MaxRxBufferSize;
 
-typedef struct {
-	T_PDU_IT ItemType; /* value= PDU_IT_UNIQUE_RESP_ID_TABLE */
-	UNUM32 NumEntries;  /* number of entries in the table */
-	PDU_ECU_UNIQUE_RESP_DATA *pUniqueData; /* pointer to array of table entries for each ECU response */
-} PDU_UNIQUE_RESP_ID_TABLE_ITEM;
+    /* Last error tracking (9.4.7 PDUGetLastError) */
+    T_PDU_ERR_EVT                  LastErrorCode;
+    UNUM32                         LastErrorCoP;
+    UNUM32                         LastErrorTimestamp;
+    UNUM32                         LastErrorExtra;
 
-typedef struct {
-	T_PDU_UINT32 MVCI_Part1StandardVersion;
-	T_PDU_UINT32 MVCI_Part2StandardVersion;
-	T_PDU_UINT32 HwSerialNumber;
-	char         HwName[64];
-	T_PDU_UINT32 HwVersion;
-	T_PDU_UINT32 HwDate;
-	T_PDU_UINT32 HwInterface;
-	char         FwName[64];
-	T_PDU_UINT32 FwVersion;
-	T_PDU_UINT32 FwDate;
-	char         VendorName[64];
-	char         PDUApiSwName[64];
-	T_PDU_UINT32 PDUApiSwVersion;
-	T_PDU_UINT32 PDUApiSwDate;
-} PDU_VERSION_DATA;
+    /* ComParam Working & Active buffers (9.4.15 Table 24) */
+    CP_BUFFER                      WorkingCP;
+    CP_BUFFER                      ActiveCP;
 
-/* Result data payload inside an event item */
-typedef struct {
-	PDU_FLAG_DATA  RxFlag;
-	T_PDU_UINT32   UniqueRespIdentifier;
-	T_PDU_UINT32   AcceptanceId;
-	PDU_FLAG_DATA  TimestampFlags;
-	T_PDU_UINT32   TxMsgDoneTimestamp;
-	T_PDU_UINT32   StartMsgTimestamp;
-	void          *pExtraInfo;
-	T_PDU_UINT32   NumDataBytes;
-	T_PDU_UINT8   *pDataBytes;
-} PDU_RESULT_DATA;
+    /* Unique Response ID Working & Active tables (9.4.27 - 9.4.28) */
+    PDU_UNIQUE_RESP_ID_TABLE_ITEM *pWorkingURID;
+    int                            URIDSetByApp;
+    VPW_URID_TABLE                 ActiveURID;
 
-typedef struct PDU_EVENT_ITEM {
-	T_PDU_IT      ItemType;       // offset 0  � ItemType value goes here
-	T_PDU_UINT32  hCoPrimitive;   // offset 4  � spec calls this hCop
-	void         *pCoPTag;        // offset 8  � NULL for us
-	T_PDU_UINT32  Timestamp;      // offset 12
-	void         *pData;          // offset 16
-} PDU_EVENT_ITEM;
+    /* Message filtering (9.5.13 - 9.5.15) */
+    PDU_IO_FILTER_LIST            *pActiveFilters;
+    int                            FilterOverrideByIoCtl;
 
-typedef struct {
-	T_PDU_UINT32 hMod;
-	T_PDU_UINT32 NumIds;
-	T_PDU_UINT32 *pResourceIdArray;
-} PDU_RSC_ID_ITEM_DATA;
+    /* Queue &Tester Present state */
+    int                            TxQueueSuspended;
+    UNUM32                         LockMaskHeld;
+    pdu_u64                        NextTesterPresentUs;
 
-typedef struct {
-	T_PDU_IT              ItemType;
-	UNUM32                NumEntries;
-	PDU_RSC_ID_ITEM_DATA *pResourceIdData;
-} PDU_RSC_ID_ITEM;
-
-#pragma pack(pop)
-
-/* keep your original PDU_HANDLE_UNDEF if you want, but only define it once */
-#ifndef PDU_HANDLE_UNDEF
-#define PDU_HANDLE_UNDEF 0xFFFFFFFEUL
-#endif
-
-/* Bosch/Tech2Win callback ABI: event item + user data */
-typedef void (PDU_CALL *T_PDU_CALLBACK)(T_PDU_UINT32 ItemType,
-	T_PDU_UINT32 hMod,
-	T_PDU_UINT32 hCLL,
-	void *pCllTag,
-	void *pAPITag);
-
-/* =========================================================================
-* Event queue � lock-free ring buffer of PDU_EVENT_ITEM*
-* ====================================================================== */
-#define EVT_QUEUE_SIZE  1024     /* must be power of 2 */
-#define EVT_QUEUE_MASK  (EVT_QUEUE_SIZE - 1)
-
-typedef struct {
-	PDU_EVENT_ITEM * volatile slots[EVT_QUEUE_SIZE];
-	volatile LONG head;         /* consumer reads here */
-	volatile LONG tail;         /* producer writes here */
-	CRITICAL_SECTION lock;      /* simple mutex � good enough at this rate */
-} EventQueue;
-
-static void evq_init(EventQueue *q) {
-	memset(q->slots, 0, sizeof(q->slots));
-	q->head = q->tail = 0;
-	InitializeCriticalSection(&q->lock);
-}
-
-static void evq_destroy(EventQueue *q) {
-	EnterCriticalSection(&q->lock);
-	while (q->head != q->tail) {
-		PDU_EVENT_ITEM *ev = q->slots[q->head & EVT_QUEUE_MASK];
-		if (ev) { free(ev->pData); free(ev); }
-		q->head++;
-	}
-	LeaveCriticalSection(&q->lock);
-	DeleteCriticalSection(&q->lock);
-}
-
-/* Returns 1 on success, 0 if full (frame dropped) */
-static int evq_push(EventQueue *q, PDU_EVENT_ITEM *ev) {
-	int ok = 0;
-	EnterCriticalSection(&q->lock);
-	if ((q->tail - q->head) < EVT_QUEUE_SIZE) {
-		q->slots[q->tail & EVT_QUEUE_MASK] = ev;
-		q->tail++;
-		ok = 1;
-	}
-	LeaveCriticalSection(&q->lock);
-	return ok;
-}
-
-/* Returns NULL if empty */
-static PDU_EVENT_ITEM *evq_pop(EventQueue *q) {
-	PDU_EVENT_ITEM *ev = NULL;
-	EnterCriticalSection(&q->lock);
-	if (q->head != q->tail) {
-		ev = q->slots[q->head & EVT_QUEUE_MASK];
-		q->slots[q->head & EVT_QUEUE_MASK] = NULL;
-		q->head++;
-	}
-	LeaveCriticalSection(&q->lock);
-	return ev;
-}
-
-static PDU_EVENT_ITEM g_EmptyEvent = { 0 };
-static EventQueue     g_ModuleEvtQ;
-static int            g_ModuleEvtQInit = 0;
-
-/* =========================================================================
-* Per-connection state
-* ====================================================================== */
-#define MAX_CONNECTIONS  8
-
-typedef struct {
-	int           InUse;
-	T_PDU_UINT32  ResourceId;
-	T_PDU_UINT32  ModHandle;
-	T_PDU_UINT32  LastCoPrimHandle;
-	unsigned long J2534ChannelID;
-	unsigned long J2534FilterID;
-	int           ChannelOpen;
-	int           Connected;
-	EventQueue    EvtQ;
-	DWORD         LastCoPrimTime;
-
-	HANDLE        hRxThread;
-	volatile int  RxThreadRun;
-
-	T_PDU_UINT32  CllState;
-	T_PDU_UINT32  LastError;
-
-
-	PDU_UNIQUE_RESP_ID_TABLE_ITEM *pWorkingURID;
-	VPW_URID_TABLE ActiveURID;
-	PDU_IO_FILTER_LIST *pActiveFilters;
-
-	int           PrimitiveActive;
-
-	int           ResultCount;
-	int           ExpectedResults;
-	int           FilterActive;
-	int           FilterOverrideByIoCtl;
-
+    /* Multi-CoP slots + recently finished history */
+    COP_SLOT                       CoPs[MAX_COPS_PER_CLL];
+    FINISHED_COP_INFO              FinishedRing[FINISHED_COP_RING_SZ];
+    UNUM32                         FinishedRingIdx;
 } PDU_CONN_STATE;
 
-
-/* =========================================================================
-* Global DLL state
-* ====================================================================== */
 static struct {
-	int              Constructed;
-	T_PDU_UINT32     LastError;
-	HMODULE          hJ2534Dll;
-	unsigned long    J2534DeviceID;
-	int              DeviceOpen;
+    int                        Constructed;
+    CRITICAL_SECTION           GlobalLock;
+    int                        GlobalLockInit;
 
-	/* smj2534.dll function pointers */
-	FN_PassThruOpen             pfOpen;
-	FN_PassThruClose            pfClose;
-	FN_PassThruConnect          pfConnect;
-	FN_PassThruDisconnect       pfDisconnect;
-	FN_PassThruReadMsgs         pfReadMsgs;
-	FN_PassThruWriteMsgs        pfWriteMsgs;
-	FN_PassThruStartMsgFilter   pfStartFilter;
-	FN_PassThruStopMsgFilter    pfStopFilter;
-	FN_PassThruIoctl            pfIoctl;
-	FN_PassThruGetLastError     pfGetLastError;
+    void                      *pAPITag;
+    char                       OptionStr[256];
+    char                       DllPath[MAX_PATH];
+    char                       MdiPath[MAX_PATH];
+    HANDLE                     hIdentMutex;
 
-	PDU_CONN_STATE  Connections[MAX_CONNECTIONS];
-	T_PDU_CALLBACK  EventCallback;
-	void           *pCallbackUserData;
+    /* Module 1 state */
+    int                        NumModules;
+    UNUM32                     ModuleHandle;
+    T_PDU_STATUS               ModuleStatus;
+    T_PDU_ERR_EVT              ModLastError;
+    UNUM32                     ModLastErrorTimestamp;
+    UNUM32                     ModLastErrorExtra;
 
-	char            MdiPath[MAX_PATH];
-	char            DllPath[MAX_PATH];   /* our own DLL path, for registry */
+    /* Event queues & callbacks (9.4.21 - 9.4.22) */
+    EventQueue                 SystemEvtQ;
+    EventQueue                 ModuleEvtQ;
+    CALLBACKFNC                SystemCallback;
+    CALLBACKFNC                ModuleCallback;
 
-	CRITICAL_SECTION GlobalLock;
-	HANDLE			hIdentMutex;
+    /* Shared physical J2534 device & VPW channel */
+    HMODULE                    hJ2534Dll;
+    int                        DeviceOpen;
+    unsigned long              J2534DeviceID;
+    int                        VpwChannelOpen;
+    unsigned long              VpwChannelID;
+    unsigned long              VpwPassAllFilterID;
+    int                        VpwOnlineCount;
+    UNUM32                     PhysBaudrate;
+    UNUM32                     PhysIFRCtrl;
+    UNUM32                     PhysLoopback;
+    UNUM32                     PhysTransmitInd;
+    UNUM32                     PhysStartMsgInd;
+    UNUM32                     PhysTermination;
+
+    /* Resource locks (9.4.13 - 9.4.14) */
+    UNUM32                     LockedParamCLL;
+    UNUM32                     LockedTxCLL;
+
+    /* J2534 function pointers */
+    FN_PassThruOpen            pfOpen;
+    FN_PassThruClose           pfClose;
+    FN_PassThruConnect         pfConnect;
+    FN_PassThruDisconnect      pfDisconnect;
+    FN_PassThruReadMsgs        pfReadMsgs;
+    FN_PassThruWriteMsgs       pfWriteMsgs;
+    FN_PassThruStartMsgFilter  pfStartFilter;
+    FN_PassThruStopMsgFilter   pfStopFilter;
+    FN_PassThruIoctl           pfIoctl;
+    FN_PassThruGetLastError    pfGetLastError;
+
+    /* Background RX & CoP timer worker threads */
+    HANDLE                     hRxThread;
+    volatile int               RxThreadRun;
+    HANDLE                     hWorkerThread;
+    HANDLE                     hWorkerWakeEvent;
+    volatile int               WorkerThreadRun;
+
+    UNUM32                     NextCoPHandle;
+    PDU_CONN_STATE             Connections[MAX_CONNECTIONS];
 } g;
 
 /* =========================================================================
-* ComParam Store (per CLL)
-* ========================================================================= */
-
-#define MAX_COMPARAMS_PER_CLL 64
-
+ * Pending Callback Notification Helper (ALWAYS invoke outside GlobalLock!)
+ * ========================================================================= */
 typedef struct {
-	UNUM32 ParamId;
-	UNUM32 Value;
-	int    InUse;
-} CP_ENTRY;
+    CALLBACKFNC    cb;
+    T_PDU_EVT_DATA evtType;
+    UNUM32         hMod;
+    UNUM32         hCLL;
+    void          *pCllTag;
+    void          *pAPITag;
+} PENDING_CB;
 
+#define MAX_PENDING_CBS 32
 typedef struct {
-	CP_ENTRY Entries[MAX_COMPARAMS_PER_CLL];
-} CP_STORE;
+    PENDING_CB list[MAX_PENDING_CBS];
+    int        count;
+} CB_BATCH;
 
-static CP_STORE g_CpStore[MAX_CONNECTIONS];
-
-static CP_STORE *GetCpStore(T_PDU_UINT32 hCLL)
+static void cb_batch_init(CB_BATCH *b)
 {
-	if (hCLL >= MAX_CONNECTIONS) return NULL;
-	if (!g.Connections[hCLL].InUse) return NULL;
-	return &g_CpStore[hCLL];
+    b->count = 0;
 }
 
-static void CpSet(CP_STORE *store, UNUM32 pid, UNUM32 val)
+static void cb_batch_add(CB_BATCH *b, CALLBACKFNC cb, T_PDU_EVT_DATA evtType,
+                         UNUM32 hMod, UNUM32 hCLL, void *pCllTag, void *pAPITag)
 {
-	for (int i = 0; i < MAX_COMPARAMS_PER_CLL; i++) {
-		if (store->Entries[i].InUse && store->Entries[i].ParamId == pid) {
-			store->Entries[i].Value = val;
-			return;
-		}
-	}
-	for (int i = 0; i < MAX_COMPARAMS_PER_CLL; i++) {
-		if (!store->Entries[i].InUse) {
-			store->Entries[i].InUse = 1;
-			store->Entries[i].ParamId = pid;
-			store->Entries[i].Value = val;
-			return;
-		}
-	}
-	LOG1("CpSet: store full, dropping ParamId=%u", pid);
+    if (!b || !cb || b->count >= MAX_PENDING_CBS) return;
+    b->list[b->count].cb = cb;
+    b->list[b->count].evtType = evtType;
+    b->list[b->count].hMod = hMod;
+    b->list[b->count].hCLL = hCLL;
+    b->list[b->count].pCllTag = pCllTag;
+    b->list[b->count].pAPITag = pAPITag;
+    b->count++;
 }
 
-static int CpGet(CP_STORE *store, UNUM32 pid, UNUM32 *pVal)
+static void cb_batch_fire(const CB_BATCH *b)
 {
-	for (int i = 0; i < MAX_COMPARAMS_PER_CLL; i++) {
-		if (store->Entries[i].InUse && store->Entries[i].ParamId == pid) {
-			*pVal = store->Entries[i].Value;
-			return 1;
-		}
-	}
-	return 0;
+    int i;
+    if (!b) return;
+    for (i = 0; i < b->count; i++) {
+        b->list[i].cb(
+            b->list[i].evtType,
+            b->list[i].hMod,
+            b->list[i].hCLL,
+            b->list[i].pCllTag,
+            b->list[i].pAPITag);
+    }
+}
+
+/* 9.4.22 NOTE 2 fallback: CLL -> Module -> System */
+static CALLBACKFNC ResolveCllCallback(PDU_CONN_STATE *c)
+{
+    if (c && c->EventCallback) return c->EventCallback;
+    if (g.ModuleCallback) return g.ModuleCallback;
+    return g.SystemCallback;
+}
+
+static CALLBACKFNC ResolveModuleCallback(void)
+{
+    if (g.ModuleCallback) return g.ModuleCallback;
+    return g.SystemCallback;
+}
+
+static void QueueCllEvent(PDU_CONN_STATE *c, PDU_EVENT_ITEM *ev, CB_BATCH *cbs)
+{
+    int wasEmpty = 0;
+    int dataLost = 0;
+    CALLBACKFNC cb;
+
+    if (!c || !ev) {
+        if (ev) DestroyItemInternal((PDU_ITEM *)ev);
+        return;
+    }
+
+    if (!evq_push_ex(&c->EvtQ, ev, &wasEmpty, &dataLost)) {
+        DestroyItemInternal((PDU_ITEM *)ev);
+    }
+
+    cb = ResolveCllCallback(c);
+    if (cb && cbs) {
+        if (dataLost) {
+            cb_batch_add(cbs, cb, PDU_EVT_DATA_LOST, c->hMod, c->hCLL, c->pCllTag, g.pAPITag);
+        }
+        if (wasEmpty) {
+            cb_batch_add(cbs, cb, PDU_EVT_DATA_AVAILABLE, c->hMod, c->hCLL, c->pCllTag, g.pAPITag);
+        }
+    }
+}
+
+static void QueueModuleEvent(PDU_EVENT_ITEM *ev, CB_BATCH *cbs)
+{
+    int wasEmpty = 0;
+    int dataLost = 0;
+    CALLBACKFNC cb;
+
+    if (!ev) return;
+    if (!evq_push_ex(&g.ModuleEvtQ, ev, &wasEmpty, &dataLost)) {
+        DestroyItemInternal((PDU_ITEM *)ev);
+    }
+    cb = ResolveModuleCallback();
+    if (cb && cbs && wasEmpty) {
+        cb_batch_add(cbs, cb, PDU_EVT_DATA_AVAILABLE, g.ModuleHandle, PDU_HANDLE_UNDEF, NULL, g.pAPITag);
+    }
+}
+
+static void PushCllStatusEvent(PDU_CONN_STATE *c, UNUM32 hCoP, void *pCoPTag, T_PDU_STATUS st, CB_BATCH *cbs)
+{
+    PDU_EVENT_ITEM *ev;
+    T_PDU_STATUS *pSt;
+
+    ev = (PDU_EVENT_ITEM *)calloc(1, sizeof(PDU_EVENT_ITEM));
+    pSt = (T_PDU_STATUS *)calloc(1, sizeof(T_PDU_STATUS));
+    if (!ev || !pSt) {
+        if (ev) free(ev);
+        if (pSt) free(pSt);
+        return;
+    }
+    *pSt = st;
+    ev->ItemType = PDU_IT_STATUS;
+    ev->hCop = hCoP;
+    ev->pCoPTag = (hCoP == PDU_HANDLE_UNDEF) ? NULL : pCoPTag;
+    ev->Timestamp = GetTimestampUs();
+    ev->pData = pSt;
+
+    logmsg("Event: CLL=%u hCoP=0x%08X STATUS=0x%04X", c->hCLL, hCoP, st);
+    QueueCllEvent(c, ev, cbs);
+}
+
+static void PushCllErrorEvent(PDU_CONN_STATE *c, UNUM32 hCoP, void *pCoPTag,
+                              T_PDU_ERR_EVT errCode, UNUM32 extraErr, CB_BATCH *cbs)
+{
+    PDU_EVENT_ITEM *ev;
+    PDU_ERROR_DATA *pErr;
+    UNUM32 ts = GetTimestampUs();
+
+    c->LastErrorCode = errCode;
+    c->LastErrorCoP = hCoP;
+    c->LastErrorTimestamp = ts;
+    c->LastErrorExtra = extraErr;
+
+    ev = (PDU_EVENT_ITEM *)calloc(1, sizeof(PDU_EVENT_ITEM));
+    pErr = (PDU_ERROR_DATA *)calloc(1, sizeof(PDU_ERROR_DATA));
+    if (!ev || !pErr) {
+        if (ev) free(ev);
+        if (pErr) free(pErr);
+        return;
+    }
+    pErr->ErrorCodeId = errCode;
+    pErr->ExtraErrorInfoId = extraErr;
+    ev->ItemType = PDU_IT_ERROR;
+    ev->hCop = hCoP;
+    ev->pCoPTag = (hCoP == PDU_HANDLE_UNDEF) ? NULL : pCoPTag;
+    ev->Timestamp = ts;
+    ev->pData = pErr;
+
+    logmsg("Event: CLL=%u hCoP=0x%08X ERROR=0x%04X extra=0x%08X", c->hCLL, hCoP, errCode, extraErr);
+    QueueCllEvent(c, ev, cbs);
+}
+
+static void PushCllInfoEvent(PDU_CONN_STATE *c, T_PDU_INFO infoCode, UNUM32 extraInfo, CB_BATCH *cbs)
+{
+    PDU_EVENT_ITEM *ev;
+    PDU_INFO_DATA *pInf;
+
+    ev = (PDU_EVENT_ITEM *)calloc(1, sizeof(PDU_EVENT_ITEM));
+    pInf = (PDU_INFO_DATA *)calloc(1, sizeof(PDU_INFO_DATA));
+    if (!ev || !pInf) {
+        if (ev) free(ev);
+        if (pInf) free(pInf);
+        return;
+    }
+    pInf->InfoCode = infoCode;
+    pInf->ExtraInfoData = extraInfo;
+    ev->ItemType = PDU_IT_INFO;
+    ev->hCop = PDU_HANDLE_UNDEF;
+    ev->pCoPTag = NULL;
+    ev->Timestamp = GetTimestampUs();
+    ev->pData = pInf;
+
+    QueueCllEvent(c, ev, cbs);
 }
 
 /* =========================================================================
-* DPDU Runtime Identifiers (NOT from the .mdi file)
-* ========================================================================= */
-static const T_PDU_UINT32 RUNTIME_ModuleID = 1;
-static const T_PDU_UINT32 RUNTIME_ObjectID = 1;
-static const T_PDU_UINT32 RUNTIME_ResourceID = 1;
-static const T_PDU_UINT32 RUNTIME_ComLogicalLinkID = 1;
+ * ComParam & URID Deep-Copy / Buffer Management Helpers
+ * ========================================================================= */
+static void FreeParamData(PDU_PARAM_ITEM *p)
+{
+    if (!p || !p->pComParamData) return;
+
+    switch (p->ComParamDataType) {
+    case PDU_PT_BYTEFIELD: {
+        PDU_PARAM_BYTEFIELD_DATA *bf = (PDU_PARAM_BYTEFIELD_DATA *)p->pComParamData;
+        if (bf->pDataArray) free(bf->pDataArray);
+        free(bf);
+        break;
+    }
+    case PDU_PT_LONGFIELD: {
+        PDU_PARAM_LONGFIELD_DATA *lf = (PDU_PARAM_LONGFIELD_DATA *)p->pComParamData;
+        if (lf->pDataArray) free(lf->pDataArray);
+        free(lf);
+        break;
+    }
+    case PDU_PT_STRUCTFIELD: {
+        PDU_PARAM_STRUCTFIELD_DATA *sf = (PDU_PARAM_STRUCTFIELD_DATA *)p->pComParamData;
+        if (sf->pStructArray) free(sf->pStructArray);
+        free(sf);
+        break;
+    }
+    default:
+        free(p->pComParamData);
+        break;
+    }
+    p->pComParamData = NULL;
+}
+
+static int DeepCopyParam(PDU_PARAM_ITEM *dst, const PDU_PARAM_ITEM *src)
+{
+    if (!dst || !src) return 0;
+
+    dst->ItemType = PDU_IT_PARAM;
+    dst->ComParamId = src->ComParamId;
+    dst->ComParamDataType = src->ComParamDataType;
+    dst->ComParamClass = src->ComParamClass;
+    dst->pComParamData = NULL;
+
+    if (!src->pComParamData) return 1;
+
+    switch (src->ComParamDataType) {
+    case PDU_PT_UNUM8:
+    case PDU_PT_SNUM8:
+        dst->pComParamData = calloc(1, 1);
+        if (!dst->pComParamData) return 0;
+        *(UNUM8 *)dst->pComParamData = *(const UNUM8 *)src->pComParamData;
+        break;
+
+    case PDU_PT_UNUM16:
+    case PDU_PT_SNUM16:
+        dst->pComParamData = calloc(1, 2);
+        if (!dst->pComParamData) return 0;
+        *(UNUM16 *)dst->pComParamData = *(const UNUM16 *)src->pComParamData;
+        break;
+
+    case PDU_PT_UNUM32:
+    case PDU_PT_SNUM32:
+        dst->pComParamData = calloc(1, 4);
+        if (!dst->pComParamData) return 0;
+        *(UNUM32 *)dst->pComParamData = *(const UNUM32 *)src->pComParamData;
+        break;
+
+    case PDU_PT_BYTEFIELD: {
+        const PDU_PARAM_BYTEFIELD_DATA *s = (const PDU_PARAM_BYTEFIELD_DATA *)src->pComParamData;
+        PDU_PARAM_BYTEFIELD_DATA *d = (PDU_PARAM_BYTEFIELD_DATA *)calloc(1, sizeof(PDU_PARAM_BYTEFIELD_DATA));
+        UNUM32 allocLen;
+        UNUM32 copyLen;
+        if (!d) return 0;
+        allocLen = (s->ParamMaxLen >= s->ParamActLen) ? s->ParamMaxLen : s->ParamActLen;
+        copyLen = s->ParamActLen;
+        d->ParamMaxLen = allocLen;
+        d->ParamActLen = copyLen;
+        if (allocLen > 0) {
+            d->pDataArray = (UNUM8 *)calloc(1, allocLen);
+            if (!d->pDataArray) { free(d); return 0; }
+            if (s->pDataArray && copyLen > 0) {
+                memcpy(d->pDataArray, s->pDataArray, copyLen);
+            }
+        }
+        dst->pComParamData = d;
+        break;
+    }
+
+    case PDU_PT_LONGFIELD: {
+        const PDU_PARAM_LONGFIELD_DATA *s = (const PDU_PARAM_LONGFIELD_DATA *)src->pComParamData;
+        PDU_PARAM_LONGFIELD_DATA *d = (PDU_PARAM_LONGFIELD_DATA *)calloc(1, sizeof(PDU_PARAM_LONGFIELD_DATA));
+        UNUM32 allocLen;
+        UNUM32 copyLen;
+        if (!d) return 0;
+        allocLen = (s->ParamMaxLen >= s->ParamActLen) ? s->ParamMaxLen : s->ParamActLen;
+        copyLen = s->ParamActLen;
+        d->ParamMaxLen = allocLen;
+        d->ParamActLen = copyLen;
+        if (allocLen > 0) {
+            d->pDataArray = (UNUM32 *)calloc(allocLen, sizeof(UNUM32));
+            if (!d->pDataArray) { free(d); return 0; }
+            if (s->pDataArray && copyLen > 0) {
+                memcpy(d->pDataArray, s->pDataArray, copyLen * sizeof(UNUM32));
+            }
+        }
+        dst->pComParamData = d;
+        break;
+    }
+
+    case PDU_PT_STRUCTFIELD: {
+        const PDU_PARAM_STRUCTFIELD_DATA *s = (const PDU_PARAM_STRUCTFIELD_DATA *)src->pComParamData;
+        PDU_PARAM_STRUCTFIELD_DATA *d = (PDU_PARAM_STRUCTFIELD_DATA *)calloc(1, sizeof(PDU_PARAM_STRUCTFIELD_DATA));
+        UNUM32 elemSize = 6; /* Both SESS_TIMING and ACCESS_TIMING are 6 bytes */
+        UNUM32 allocCount;
+        UNUM32 copyCount;
+        if (!d) return 0;
+        allocCount = (s->ParamMaxEntries >= s->ParamActEntries) ? s->ParamMaxEntries : s->ParamActEntries;
+        copyCount = s->ParamActEntries;
+        d->ComParamStructType = s->ComParamStructType;
+        d->ParamMaxEntries = allocCount;
+        d->ParamActEntries = copyCount;
+        if (allocCount > 0) {
+            d->pStructArray = calloc(allocCount, elemSize);
+            if (!d->pStructArray) { free(d); return 0; }
+            if (s->pStructArray && copyCount > 0) {
+                memcpy(d->pStructArray, s->pStructArray, copyCount * elemSize);
+            }
+        }
+        dst->pComParamData = d;
+        break;
+    }
+
+    default:
+        return 0;
+    }
+    return 1;
+}
+
+static UNUM32 ReadParamU32(const PDU_PARAM_ITEM *p, UNUM32 fallback)
+{
+    if (!p || !p->pComParamData) return fallback;
+    switch (p->ComParamDataType) {
+    case PDU_PT_UNUM8:
+    case PDU_PT_SNUM8:
+        return (UNUM32)(*(const UNUM8 *)p->pComParamData);
+    case PDU_PT_UNUM16:
+    case PDU_PT_SNUM16:
+        return (UNUM32)(*(const UNUM16 *)p->pComParamData);
+    case PDU_PT_UNUM32:
+    case PDU_PT_SNUM32:
+        return *(const UNUM32 *)p->pComParamData;
+    default:
+        return fallback;
+    }
+}
+
+static void CpBuffer_Free(CP_BUFFER *buf)
+{
+    size_t i;
+    if (!buf) return;
+    for (i = 0; i < NUM_COMPARAM_DEFS; i++) {
+        FreeParamData(&buf->Items[i]);
+    }
+    memset(buf, 0, sizeof(CP_BUFFER));
+}
+
+static void CpBuffer_InitDefaults(CP_BUFFER *buf, UNUM32 protocolId)
+{
+    size_t i;
+    CpBuffer_Free(buf);
+
+    for (i = 0; i < NUM_COMPARAM_DEFS; i++) {
+        const MDF_COMPARAM_DEF *def = &g_ComParamDefs[i];
+        PDU_PARAM_ITEM *it = &buf->Items[i];
+        UNUM32 defVal = def->DefaultU32;
+
+        /* Protocol-specific overrides from MDI2.mdi */
+        if (protocolId == PROTO_ID_ISO15031_J1850VPW) {
+            if (def->ComParamId == CP_RC23RequestTime) defVal = 1000000UL;
+            if (def->ComParamId == CP_TesterPresentAddrMode) defVal = 1UL;
+            if (def->ComParamId == CP_TesterPresentTime) defVal = 1000000UL;
+        }
+        /* Shared physical BusType parameters inherit active physical values (B.3.2 Table B.6) */
+        if (def->ComParamId == CP_Baudrate) defVal = g.PhysBaudrate;
+        if (def->ComParamId == CP_J1850IFRCtrl) defVal = g.PhysIFRCtrl;
+        if (def->ComParamId == CP_Loopback) defVal = g.PhysLoopback;
+        if (def->ComParamId == CP_TransmitIndEnable) defVal = g.PhysTransmitInd;
+        if (def->ComParamId == CP_StartMsgIndEnable) defVal = g.PhysStartMsgInd;
+        if (def->ComParamId == CP_TerminationType) defVal = g.PhysTermination;
+
+        it->ItemType = PDU_IT_PARAM;
+        it->ComParamId = def->ComParamId;
+        it->ComParamDataType = def->DataType;
+        it->ComParamClass = def->ParamClass;
+
+        if (def->DataType == PDU_PT_UNUM32) {
+            UNUM32 *pv = (UNUM32 *)calloc(1, sizeof(UNUM32));
+            if (pv) *pv = defVal;
+            it->pComParamData = pv;
+        } else if (def->DataType == PDU_PT_BYTEFIELD) {
+            PDU_PARAM_BYTEFIELD_DATA *bf = (PDU_PARAM_BYTEFIELD_DATA *)calloc(1, sizeof(PDU_PARAM_BYTEFIELD_DATA));
+            if (bf) {
+                bf->ParamMaxLen = def->ByteMaxLen;
+                bf->ParamActLen = def->ByteActLen;
+                if (def->ByteMaxLen > 0) {
+                    bf->pDataArray = (UNUM8 *)calloc(1, def->ByteMaxLen);
+                    if (bf->pDataArray && def->ByteActLen > 0) {
+                        bf->pDataArray[0] = def->DefaultByte0;
+                    }
+                }
+            }
+            it->pComParamData = bf;
+        }
+    }
+}
+
+static void CpBuffer_Copy(CP_BUFFER *dst, const CP_BUFFER *src, int skipPhysicalAndTP)
+{
+    size_t i;
+    for (i = 0; i < NUM_COMPARAM_DEFS; i++) {
+        T_PDU_PC cls = g_ComParamDefs[i].ParamClass;
+        if (skipPhysicalAndTP && (cls == PDU_PC_BUSTYPE || cls == PDU_PC_TESTER_PRESENT)) {
+            continue;
+        }
+        FreeParamData(&dst->Items[i]);
+        DeepCopyParam(&dst->Items[i], &src->Items[i]);
+    }
+}
+
+static PDU_PARAM_ITEM *CpBuffer_Find(CP_BUFFER *buf, UNUM32 paramId)
+{
+    size_t i;
+    for (i = 0; i < NUM_COMPARAM_DEFS; i++) {
+        if (buf->Items[i].ComParamId == paramId) {
+            return &buf->Items[i];
+        }
+    }
+    return NULL;
+}
+
+static UNUM32 CpBuffer_GetU32(const CP_BUFFER *buf, UNUM32 paramId, UNUM32 fallback)
+{
+    size_t i;
+    for (i = 0; i < NUM_COMPARAM_DEFS; i++) {
+        if (buf->Items[i].ComParamId == paramId) {
+            return ReadParamU32(&buf->Items[i], fallback);
+        }
+    }
+    return fallback;
+}
+
+static void BuildCpSnapshot(CP_SNAPSHOT *snap, const CP_BUFFER *buf, const CP_BUFFER *activeBuf, int useTemp)
+{
+    const CP_BUFFER *physSrc = activeBuf;
+    const CP_BUFFER *src = useTemp ? buf : activeBuf;
+
+    snap->P2MaxUs = CpBuffer_GetU32(src, CP_P2Max, 100000UL);
+    snap->P3MinUs = CpBuffer_GetU32(src, CP_P3Min, 55000UL);
+    snap->CyclicRespTimeoutUs = CpBuffer_GetU32(src, CP_CyclicRespTimeout, 0UL);
+    snap->HeaderFormatJ1850 = CpBuffer_GetU32(src, CP_HeaderFormatJ1850, 3UL);
+    snap->RequestAddrMode = CpBuffer_GetU32(src, CP_RequestAddrMode, 2UL);
+    snap->TesterSrcAddr = (UNUM8)(CpBuffer_GetU32(src, CP_TesterSourceAddress, 0xF1UL) & 0xFF);
+    snap->PhysReqHdr = (UNUM8)(CpBuffer_GetU32(src, CP_PhysReqFormatPriorityType, 0x6CUL) & 0xFF);
+    snap->PhysReqTgt = (UNUM8)(CpBuffer_GetU32(src, CP_PhysReqTargetAddr, 0x10UL) & 0xFF);
+    snap->FuncReqHdr = (UNUM8)(CpBuffer_GetU32(src, CP_FuncReqFormatPriorityType, 0x68UL) & 0xFF);
+    snap->FuncReqTgt = (UNUM8)(CpBuffer_GetU32(src, CP_FuncReqTargetAddr, 0x6AUL) & 0xFF);
+
+    /* Physical ComParams cannot be changed via TempParamUpdate (9.4.15.10 NOTE) */
+    snap->Loopback = CpBuffer_GetU32(physSrc, CP_Loopback, g.PhysLoopback);
+    snap->TransmitIndEnable = CpBuffer_GetU32(physSrc, CP_TransmitIndEnable, g.PhysTransmitInd);
+}
+
+/* Promote Working -> Active ComParams, checking physical lock (9.4.11.2(b) & 9.4.13.3(b)) */
+static void PromoteWorkingComParams(PDU_CONN_STATE *c, CB_BATCH *cbs)
+{
+    int lockedMismatch = 0;
+    size_t i;
+
+    for (i = 0; i < NUM_COMPARAM_DEFS; i++) {
+        T_PDU_PC cls = g_ComParamDefs[i].ParamClass;
+        UNUM32 pid = g_ComParamDefs[i].ComParamId;
+
+        if (cls == PDU_PC_BUSTYPE) {
+            UNUM32 wVal = ReadParamU32(&c->WorkingCP.Items[i], 0);
+            UNUM32 curPhys = wVal;
+            if (pid == CP_Baudrate) curPhys = g.PhysBaudrate;
+            else if (pid == CP_J1850IFRCtrl) curPhys = g.PhysIFRCtrl;
+            else if (pid == CP_Loopback) curPhys = g.PhysLoopback;
+            else if (pid == CP_TransmitIndEnable) curPhys = g.PhysTransmitInd;
+            else if (pid == CP_StartMsgIndEnable) curPhys = g.PhysStartMsgInd;
+            else if (pid == CP_TerminationType) curPhys = g.PhysTermination;
+
+            if (g.LockedParamCLL != 0 && g.LockedParamCLL != c->hCLL) {
+                if (wVal != curPhys) {
+                    lockedMismatch = 1;
+                }
+                continue; /* Locked physical ComParams are not changed */
+            }
+
+            if (pid == CP_Baudrate) g.PhysBaudrate = wVal;
+            else if (pid == CP_J1850IFRCtrl) g.PhysIFRCtrl = wVal;
+            else if (pid == CP_Loopback) g.PhysLoopback = wVal;
+            else if (pid == CP_TransmitIndEnable) g.PhysTransmitInd = wVal;
+            else if (pid == CP_StartMsgIndEnable) g.PhysStartMsgInd = wVal;
+            else if (pid == CP_TerminationType) g.PhysTermination = wVal;
+        }
+
+        FreeParamData(&c->ActiveCP.Items[i]);
+        DeepCopyParam(&c->ActiveCP.Items[i], &c->WorkingCP.Items[i]);
+    }
+
+    if (lockedMismatch) {
+        PushCllErrorEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_ERR_EVT_RSC_LOCKED, 0, cbs);
+    }
+}
 
 /* =========================================================================
-* Resource table � verbatim from MDI2.mdi
-* ====================================================================== */
-static const struct {
-	T_PDU_UINT32 ResourceId;
-	T_PDU_UINT32 ProtocolId;
-	T_PDU_UINT32 BusTypeId;
-	const char  *ShortName;
-} g_Resources[] = {
-	{ RSC_ID_J2190_ON_J1850VPW_2,   PROTO_ID_J2190_J1850VPW,    BUSTYPE_J1850_VPW, "RSC_ID_J2190_ON_J1850VPW_2" },
-	{ RSC_ID_OBD2_ON_J1850VPW_2,    PROTO_ID_ISO15031_J1850VPW, BUSTYPE_J1850_VPW, "RSC_ID_OBD2_ON_J1850VPW_2" },
-	{ RSC_ID_OBD2DSC_ON_J1850VPW_2, PROTO_ID_ISOOB_J1850,        BUSTYPE_J1850_VPW, "RSC_ID_OBD2DSC_ON_J1850VPW_2" },
-};
-#define NUM_RESOURCES  3
-// ============================================================
-// PARAM + WORKING URID memory helpers
-// Must appear above Cll_SyncURID and PDUSetUniqueRespIdTable
-// ============================================================
-
-static void FreeParam(PDU_PARAM_ITEM *p)
+ * URID Table Allocation, Deep-Copy & Sync Helpers (9.4.27 - 9.4.28, Table 67)
+ * ========================================================================= */
+static void FreeURIDTableItem(PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl)
 {
-	if (!p || !p->pComParamData) return;
+    UNUM32 i, p;
+    if (!tbl) return;
 
-	switch (p->ComParamDataType) {
-	case 0x101: case 0x102:
-	case 0x103: case 0x104:
-	case 0x105: case 0x106:
-		free(p->pComParamData);
-		break;
-
-	case 0x107: case 0x109: {
-		struct { DWORD max; DWORD cur; void *data; } *bf = p->pComParamData;
-		if (bf->data) free(bf->data);
-		free(bf);
-		break;
-	}
-
-	case 0x108: {
-		struct { DWORD type; DWORD count; DWORD size; void *entries; } *mf = p->pComParamData;
-		if (mf->entries) free(mf->entries);
-		free(mf);
-		break;
-	}
-
-	default:
-		free(p->pComParamData);
-		break;
-	}
-	p->pComParamData = NULL;
+    if (tbl->pUniqueData) {
+        for (i = 0; i < tbl->NumEntries; i++) {
+            PDU_ECU_UNIQUE_RESP_DATA *e = &tbl->pUniqueData[i];
+            if (e->pParams) {
+                for (p = 0; p < e->NumParamItems; p++) {
+                    FreeParamData(&e->pParams[p]);
+                }
+                free(e->pParams);
+                e->pParams = NULL;
+            }
+        }
+        free(tbl->pUniqueData);
+        tbl->pUniqueData = NULL;
+    }
+    free(tbl);
 }
 
-static PDU_PARAM_ITEM* DeepCopyParam(PDU_PARAM_ITEM *dst, PDU_PARAM_ITEM *src)
+static PDU_UNIQUE_RESP_ID_TABLE_ITEM *CreateDefaultURIDTemplate(void)
 {
-	if (!dst || !src) return NULL;
+    static const struct { UNUM32 id; UNUM32 val; } kDefaults[4] = {
+        { CP_FuncRespFormatPriorityType, 0x48UL },
+        { CP_FuncRespTargetAddr,         0x6BUL },
+        { CP_PhysRespFormatPriorityType, 0x6CUL },
+        { CP_EcuRespSourceAddress,       0x10UL }
+    };
+    PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl;
+    PDU_ECU_UNIQUE_RESP_DATA *entry;
+    PDU_PARAM_ITEM *params;
+    int i;
 
-	// Shallow copy POD fields
-	dst->ItemType = src->ItemType;
-	dst->ComParamId = src->ComParamId;
-	dst->ComParamDataType = src->ComParamDataType;
-	dst->ComParamClass = src->ComParamClass;
+    tbl = (PDU_UNIQUE_RESP_ID_TABLE_ITEM *)calloc(1, sizeof(PDU_UNIQUE_RESP_ID_TABLE_ITEM));
+    if (!tbl) return NULL;
 
-	// Deep copy pComParamData
-	if (!src->pComParamData) {
-		dst->pComParamData = NULL;
-		return dst;
-	}
+    entry = (PDU_ECU_UNIQUE_RESP_DATA *)calloc(1, sizeof(PDU_ECU_UNIQUE_RESP_DATA));
+    if (!entry) { free(tbl); return NULL; }
 
-	switch (src->ComParamDataType) {
-	case 0x101: case 0x102:
-		dst->pComParamData = malloc(1);
-		*(BYTE*)dst->pComParamData = *(BYTE*)src->pComParamData;
-		break;
-	case 0x103: case 0x104:
-		dst->pComParamData = malloc(2);
-		*(USHORT*)dst->pComParamData = *(USHORT*)src->pComParamData;
-		break;
-	case 0x105: case 0x106:
-		dst->pComParamData = malloc(4);
-		*(DWORD*)dst->pComParamData = *(DWORD*)src->pComParamData;
-		break;
-	case 0x107: case 0x109: {
-		struct { DWORD max; DWORD cur; void *data; } *s, *d;
-		s = src->pComParamData;
-		d = malloc(0xC);
-		d->max = s->max;
-		d->cur = s->cur;
-		d->data = (s->max && s->data) ? malloc(s->max) : NULL;
-		if (d->data) { memset(d->data, 0, s->max); memcpy(d->data, s->data, s->cur); }
-		dst->pComParamData = d;
-		break;
-	}
-	case 0x108: {
-		struct { DWORD type; DWORD count; DWORD size; void *entries; } *s, *d;
-		s = src->pComParamData;
-		d = malloc(0x10);
-		d->type = s->type; d->count = s->count; d->size = s->size;
-		d->entries = (s->count && s->entries) ? malloc(s->count * 6) : NULL;
-		if (d->entries) { memset(d->entries, 0, s->count * 6); memcpy(d->entries, s->entries, s->count * 6); }
-		dst->pComParamData = d;
-		break;
-	}
-	default:
-		dst->pComParamData = NULL;
-		break;
-	}
-	return dst;
+    params = (PDU_PARAM_ITEM *)calloc(4, sizeof(PDU_PARAM_ITEM));
+    if (!params) { free(entry); free(tbl); return NULL; }
+
+    tbl->ItemType = PDU_IT_UNIQUE_RESP_ID_TABLE;
+    tbl->NumEntries = 1;
+    tbl->pUniqueData = entry;
+
+    entry->UniqueRespIdentifier = PDU_ID_UNDEF;
+    entry->NumParamItems = 4;
+    entry->pParams = params;
+
+    for (i = 0; i < 4; i++) {
+        UNUM32 *pv = (UNUM32 *)calloc(1, sizeof(UNUM32));
+        if (!pv) {
+            FreeURIDTableItem(tbl);
+            return NULL;
+        }
+        *pv = kDefaults[i].val;
+        params[i].ItemType = PDU_IT_PARAM;
+        params[i].ComParamId = kDefaults[i].id;
+        params[i].ComParamDataType = PDU_PT_UNUM32;
+        params[i].ComParamClass = PDU_PC_UNIQUE_ID;
+        params[i].pComParamData = pv;
+    }
+    return tbl;
 }
 
-static void FreeWorkingURID(PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl)
+static PDU_UNIQUE_RESP_ID_TABLE_ITEM *CloneURIDTableItem(const PDU_UNIQUE_RESP_ID_TABLE_ITEM *src)
 {
-	UNUM32 i, p;
-	if (!tbl) return;
+    PDU_UNIQUE_RESP_ID_TABLE_ITEM *dst;
+    UNUM32 i, p;
 
-	if (tbl->pUniqueData) {
-		for (i = 0; i < tbl->NumEntries; i++) {
-			PDU_ECU_UNIQUE_RESP_DATA *entry = &tbl->pUniqueData[i];
-			if (entry->pParams) {
-				for (p = 0; p < entry->NumParamItems; p++)
-					FreeParam(&entry->pParams[p]);
-				free(entry->pParams);
-				entry->pParams = NULL;
-			}
-		}
-		free(tbl->pUniqueData);
-		tbl->pUniqueData = NULL;
-	}
-	free(tbl);
+    if (!src) return NULL;
+    dst = (PDU_UNIQUE_RESP_ID_TABLE_ITEM *)calloc(1, sizeof(PDU_UNIQUE_RESP_ID_TABLE_ITEM));
+    if (!dst) return NULL;
+
+    dst->ItemType = PDU_IT_UNIQUE_RESP_ID_TABLE;
+    dst->NumEntries = src->NumEntries;
+
+    if (src->NumEntries > 0 && src->pUniqueData) {
+        dst->pUniqueData = (PDU_ECU_UNIQUE_RESP_DATA *)calloc(src->NumEntries, sizeof(PDU_ECU_UNIQUE_RESP_DATA));
+        if (!dst->pUniqueData) {
+            free(dst);
+            return NULL;
+        }
+        for (i = 0; i < src->NumEntries; i++) {
+            const PDU_ECU_UNIQUE_RESP_DATA *se = &src->pUniqueData[i];
+            PDU_ECU_UNIQUE_RESP_DATA *de = &dst->pUniqueData[i];
+            de->UniqueRespIdentifier = se->UniqueRespIdentifier;
+            de->NumParamItems = se->NumParamItems;
+            if (se->NumParamItems > 0 && se->pParams) {
+                de->pParams = (PDU_PARAM_ITEM *)calloc(se->NumParamItems, sizeof(PDU_PARAM_ITEM));
+                if (!de->pParams) {
+                    FreeURIDTableItem(dst);
+                    return NULL;
+                }
+                for (p = 0; p < se->NumParamItems; p++) {
+                    if (!DeepCopyParam(&de->pParams[p], &se->pParams[p])) {
+                        FreeURIDTableItem(dst);
+                        return NULL;
+                    }
+                    de->pParams[p].ComParamClass = PDU_PC_UNIQUE_ID;
+                }
+            }
+        }
+    }
+    return dst;
 }
 
-// ============================================================
-// RX gating helpers (URID + filter logic)
-// ============================================================
 static void FreeVPWURIDTable(VPW_URID_TABLE *t)
 {
-	if (t->pEntries) {
-		free(t->pEntries);
-		t->pEntries = NULL;
-	}
-	t->NumEntries = 0;
+    if (!t) return;
+    if (t->pEntries) {
+        free(t->pEntries);
+        t->pEntries = NULL;
+    }
+    t->NumEntries = 0;
 }
 
 static void Cll_SyncURID(PDU_CONN_STATE *c)
 {
-	logmsg("Cll_SyncURID CALLED");
-	FreeVPWURIDTable(&c->ActiveURID);
+    PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl;
+    UNUM32 i, p;
 
-	if (!c)
-		return;
+    if (!c) return;
+    FreeVPWURIDTable(&c->ActiveURID);
 
-	PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl = c->pWorkingURID;
-	if (!tbl || !tbl->NumEntries || !tbl->pUniqueData)
-		return;
+    if (!c->URIDSetByApp) {
+        /* Prior to PDUSetUniqueRespIdTable: default catch-all entry (PDU_ID_UNDEF, J.1.3.2.2) */
+        c->ActiveURID.pEntries = (VPW_URID_ENTRY *)calloc(1, sizeof(VPW_URID_ENTRY));
+        if (c->ActiveURID.pEntries) {
+            c->ActiveURID.NumEntries = 1;
+            c->ActiveURID.pEntries[0].UniqueRespIdentifier = PDU_ID_UNDEF;
+            c->ActiveURID.pEntries[0].IsCatchAll = 1;
+            c->ActiveURID.pEntries[0].FuncRespHdr = 0x48;
+            c->ActiveURID.pEntries[0].FuncRespTgt = 0x6B;
+            c->ActiveURID.pEntries[0].PhysRespHdr = 0x6C;
+            c->ActiveURID.pEntries[0].EcuSrcAddr = 0xFF;
+        }
+        return;
+    }
 
-	c->ActiveURID.pEntries =
-		(VPW_URID_ENTRY*)calloc(tbl->NumEntries, sizeof(VPW_URID_ENTRY));
-	if (!c->ActiveURID.pEntries)
-		return;
+    tbl = c->pWorkingURID;
+    if (!tbl || tbl->NumEntries == 0 || !tbl->pUniqueData) return;
 
-	c->ActiveURID.NumEntries = tbl->NumEntries;
+    c->ActiveURID.pEntries = (VPW_URID_ENTRY *)calloc(tbl->NumEntries, sizeof(VPW_URID_ENTRY));
+    if (!c->ActiveURID.pEntries) return;
+    c->ActiveURID.NumEntries = tbl->NumEntries;
 
-	UNUM32 i;
-	for (i = 0; i < tbl->NumEntries; i++) {
-		PDU_ECU_UNIQUE_RESP_DATA *src = &tbl->pUniqueData[i];
-		VPW_URID_ENTRY *dst = &c->ActiveURID.pEntries[i];
+    for (i = 0; i < tbl->NumEntries; i++) {
+        PDU_ECU_UNIQUE_RESP_DATA *src = &tbl->pUniqueData[i];
+        VPW_URID_ENTRY *dst = &c->ActiveURID.pEntries[i];
 
-		dst->UniqueRespIdentifier = src->UniqueRespIdentifier;
-		dst->IsCatchAll = (src->UniqueRespIdentifier == PDU_ID_UNDEF);
-		dst->ExpectedHdrByte = 0x48;
-		dst->ExpectedTargetAddr = 0x6B;
-		dst->ExpectedSrcAddr = 0xFF;
+        dst->UniqueRespIdentifier = src->UniqueRespIdentifier;
+        dst->FuncRespHdr = 0x48;
+        dst->FuncRespTgt = 0x6B;
+        dst->PhysRespHdr = 0x6C;
+        dst->EcuSrcAddr = 0xFF;
+        dst->IsCatchAll = (src->UniqueRespIdentifier == PDU_ID_UNDEF && src->NumParamItems == 0);
 
-		UNUM32 p;
-		for (p = 0; p < src->NumParamItems; p++) {
-			PDU_PARAM_ITEM *cp = &src->pParams[p];
-			if (!cp || !cp->pComParamData)
-				continue;
+        for (p = 0; p < src->NumParamItems; p++) {
+            PDU_PARAM_ITEM *cp = &src->pParams[p];
+            UNUM32 val;
+            if (!cp || !cp->pComParamData) continue;
+            val = ReadParamU32(cp, 0);
 
-			UNUM32 val = 0;
-			if (cp->ComParamDataType == PDU_PT_UNUM8 || cp->ComParamDataType == PDU_PT_SNUM8)
-				val = *(UNUM8*)cp->pComParamData;
-			else if (cp->ComParamDataType == PDU_PT_UNUM16 || cp->ComParamDataType == PDU_PT_SNUM16)
-				val = *(uint16_t*)cp->pComParamData;
-			else
-				val = *(UNUM32*)cp->pComParamData;
-
-			switch (cp->ComParamId) {
-			case CP_EcuRespSourceAddress:
-				dst->ExpectedSrcAddr = (UNUM8)(val & 0xFF);
-				break;
-			case CP_FuncRespFormatPriorityType:
-			case CP_PhysRespFormatPriorityType:
-				dst->ExpectedHdrByte = (UNUM8)(val & 0xFF);
-				break;
-			case CP_FuncRespTargetAddr:
-				dst->ExpectedTargetAddr = (UNUM8)(val & 0xFF);
-				break;
-			}
-		}
-
-		logmsg("Cll_SyncURID: [%u] id=0x%08X hdr=0x%02X tgt=0x%02X src=0x%02X catchall=%d",
-			i, dst->UniqueRespIdentifier, dst->ExpectedHdrByte,
-			dst->ExpectedTargetAddr, dst->ExpectedSrcAddr, dst->IsCatchAll);
-	}
+            switch (cp->ComParamId) {
+            case CP_FuncRespFormatPriorityType:
+                dst->FuncRespHdr = (UNUM8)(val & 0xFF);
+                dst->HasFuncHdr = 1;
+                break;
+            case CP_FuncRespTargetAddr:
+                dst->FuncRespTgt = (UNUM8)(val & 0xFF);
+                dst->HasFuncTgt = 1;
+                break;
+            case CP_PhysRespFormatPriorityType:
+                dst->PhysRespHdr = (UNUM8)(val & 0xFF);
+                dst->HasPhysHdr = 1;
+                break;
+            case CP_EcuRespSourceAddress:
+                dst->EcuSrcAddr = (UNUM8)(val & 0xFF);
+                dst->HasSrcAddr = 1;
+                break;
+            default:
+                break;
+            }
+        }
+        if (src->UniqueRespIdentifier == PDU_ID_UNDEF && !dst->HasSrcAddr) {
+            dst->IsCatchAll = 1;
+        }
+        logmsg("Cll_SyncURID: [%u] URID=0x%08X func=0x%02X/0x%02X phys=0x%02X src=0x%02X catchAll=%d",
+            i, dst->UniqueRespIdentifier, dst->FuncRespHdr, dst->FuncRespTgt,
+            dst->PhysRespHdr, dst->EcuSrcAddr, dst->IsCatchAll);
+    }
 }
 
-static void RebuildJ2534Filters(PDU_CONN_STATE *c)
+/* Match 3-byte J1850 header against ActiveURID per 9.4.28.7 & Table 67 */
+static int MatchURID(PDU_CONN_STATE *c, const UNUM8 *raw, UNUM32 rawLen,
+                     UNUM8 testerAddr, UNUM32 *pMatchedUrid)
 {
-	logmsg("RebuildJ2534Filters: CALLED");
-	if (!c || c->J2534ChannelID == (unsigned long)-1)
-		return;
+    UNUM32 i;
+    int hasCatchAll = 0;
 
-	if (c->FilterOverrideByIoCtl) {
-		/* Client set its own J2534 filters via PDU_IOCTL_START_MSG_FILTER.
-		 * We must still install a hardware pass-all so the SM2 Pro passes
-		 * frames up to us; the software filter layer (Cll_ResultAllowed)
-		 * will do the per-frame gating on top. */
-		PASSTHRU_MSG mask = { 0 }, pat = { 0 };
-		unsigned long fid = 0;
-		long fret;
-		mask.ProtocolID = pat.ProtocolID = J2534_J1850VPW;
-		mask.DataSize   = pat.DataSize   = 1;
-		mask.Data[0]    = 0x00;
-		pat.Data[0]     = 0x00;
-		fret = g.pfStartFilter(c->J2534ChannelID, J2534_PASS_FILTER,
-			&mask, &pat, NULL, &fid);
-		logmsg("RebuildJ2534Filters: override-path pass-all ret=%ld fid=%lu", fret, fid);
-		if (fret == J2534_STATUS_NOERROR)
-			c->J2534FilterID = fid;
-		return;
-	}
+    if (pMatchedUrid) *pMatchedUrid = PDU_ID_UNDEF;
+    if (!c) return 0;
 
+    /* 9.2.6.3.6 RawMode: client handles headers & ECU binding */
+    if (c->RawMode) {
+        if (pMatchedUrid) *pMatchedUrid = PDU_ID_UNDEF;
+        return 1;
+    }
 
-	c->J2534FilterID = (unsigned long)-1;
+    if (rawLen < 3) return 0;
 
-	long ret = g.pfIoctl(c->J2534ChannelID, IOCTL_CLEAR_MSG_FILTERS, NULL, NULL);
-	logmsg("RebuildJ2534Filters: CLEAR ret=%ld", ret);
+    /* 9.4.28.7.2: First check all known ECU entries */
+    for (i = 0; i < c->ActiveURID.NumEntries; i++) {
+        VPW_URID_ENTRY *e = &c->ActiveURID.pEntries[i];
+        int funcMatch = 0;
+        int physMatch = 0;
 
-	int installed = 0;
-	UNUM32 i;
+        if (e->IsCatchAll) {
+            hasCatchAll = 1;
+            continue;
+        }
+        if (e->HasSrcAddr && raw[2] != e->EcuSrcAddr) {
+            continue;
+        }
 
-	for (i = 0; i < c->ActiveURID.NumEntries; i++) {
-		VPW_URID_ENTRY *e = &c->ActiveURID.pEntries[i];
+        /* Functional response check (Table 67: FuncRespTargetAddr OR TesterSourceAddr) */
+        if (raw[0] == e->FuncRespHdr &&
+            (raw[1] == e->FuncRespTgt || raw[1] == testerAddr)) {
+            funcMatch = 1;
+        }
+        /* Physical response check (Table 67 + GM Class 2 0x6C / 0x2C / 0x48 replies to TesterSourceAddr) */
+        if ((raw[0] == e->PhysRespHdr || raw[0] == 0x6C || raw[0] == 0x2C) &&
+            raw[1] == testerAddr) {
+            physMatch = 1;
+        }
 
-		if (e->IsCatchAll || e->ExpectedSrcAddr == 0xFF)
-			continue;
+        if (funcMatch || physMatch) {
+            if (pMatchedUrid) *pMatchedUrid = e->UniqueRespIdentifier;
+            return 1;
+        }
+    }
 
-		PASSTHRU_MSG mask = { 0 }, pat = { 0 };
-		mask.ProtocolID = pat.ProtocolID = J2534_J1850VPW;
-		mask.DataSize = pat.DataSize = 3;
-
-		mask.Data[0] = 0xFF; pat.Data[0] = e->ExpectedHdrByte;
-		mask.Data[1] = 0xFF; pat.Data[1] = e->ExpectedTargetAddr;
-		mask.Data[2] = 0xFF; pat.Data[2] = e->ExpectedSrcAddr;
-
-		unsigned long fid = 0;
-		ret = g.pfStartFilter(c->J2534ChannelID, J2534_PASS_FILTER,
-			&mask, &pat, NULL, &fid);
-
-		logmsg("RebuildJ2534Filters: src=0x%02X ret=%ld fid=%lu",
-			e->ExpectedSrcAddr, ret, fid);
-
-		if (ret == J2534_STATUS_NOERROR) {
-			c->J2534FilterID = fid;
-			installed++;
-		}
-	}
-
-	if (installed == 0) {
-		PASSTHRU_MSG mask = { 0 }, pat = { 0 };
-		mask.ProtocolID = pat.ProtocolID = J2534_J1850VPW;
-		mask.DataSize = pat.DataSize = 1;
-		mask.Data[0] = 0x00;
-		pat.Data[0] = 0x00;
-
-		unsigned long fid = 0;
-		ret = g.pfStartFilter(c->J2534ChannelID, J2534_PASS_FILTER,
-			&mask, &pat, NULL, &fid);
-
-		logmsg("RebuildJ2534Filters: pass-all fallback ret=%ld fid=%lu", ret, fid);
-
-		if (ret == J2534_STATUS_NOERROR)
-			c->J2534FilterID = fid;
-	}
-}
-
-static int Cll_ResultAllowed(PDU_CONN_STATE *c, PASSTHRU_MSG *msg)
-{
-	UNUM32 i;
-	UNUM32 j;
-
-	if (!c || !msg)
-		return 1;
-
-	if (!c->FilterActive)
-		return 1;
-
-	if (!c->pActiveFilters)
-		return 1;
-
-	if (!c->pActiveFilters->pFilterData)
-		return 1;
-
-	if (c->pActiveFilters->NumFilterEntries == 0)
-		return 1;
-
-	for (i = 0; i < c->pActiveFilters->NumFilterEntries; i++) {
-		PDU_IO_FILTER_DATA *f = &c->pActiveFilters->pFilterData[i];
-		UNUM32 compareSize;
-		int match = 1;
-
-		if (f->FilterType != PDU_FLT_PASS &&
-			f->FilterType != PDU_FLT_BLOCK) {
-			continue;
-		}
-
-		compareSize = f->FilterCompareSize;
-
-		if (compareSize > 12)
-			compareSize = 12;
-
-		if (compareSize > msg->DataSize)
-			match = 0;
-
-		if (match) {
-			for (j = 0; j < compareSize; j++) {
-				if ((msg->Data[j] & f->FilterMaskMessage[j]) !=
-					f->FilterPatternMessage[j]) {
-					match = 0;
-					break;
-				}
-			}
-		}
-
-		if (match) {
-			if (f->FilterType == PDU_FLT_PASS) {
-				logmsg("Cll_ResultAllowed: PASS filter[%u] matched", i);
-				return 1;
-			}
-			else {
-				logmsg("Cll_ResultAllowed: BLOCK filter[%u] matched", i);
-				return 0;
-			}
-		}
-	}
-
-	logmsg("Cll_ResultAllowed: no filter matched, dropping");
-	return 0;
-}
-
-/* ======================================================================
-* Background RX thread
-* Runs per connection after PDUConnect; reads frames from SM2 via
-* PassThruReadMsgs and pushes PDU_EVENT_ITEMs into the connection's queue.
-* ====================================================================== */
-static unsigned __stdcall RxThreadProc(void *pArg)
-{
-	PDU_CONN_STATE *c = (PDU_CONN_STATE *)pArg;
-	PASSTHRU_MSG msgs[20];
-	unsigned long timeout;
-	unsigned long numMsgs;
-	long ret;
-
-	logmsg("RxThread Proc STARTED c=%p", c);
-
-	while (c->RxThreadRun) {
-		timeout = 50;
-		numMsgs = 20; // Batch read
-
-		ret = g.pfReadMsgs(c->J2534ChannelID, msgs, &numMsgs, timeout);
-
-		if (ret == J2534_STATUS_NOERROR && numMsgs > 0) {
-			unsigned long m;
-			for (m = 0; m < numMsgs; m++) {
-				PASSTHRU_MSG *msg = &msgs[m];
-
-				if (msg->RxStatus & TX_MSG_TYPE) {
-					continue;
-				}
-
-				/* -------------------------------------------------------
-				 * RX Gating Logic (spec J.1.3.2.2)
-				 *
-				 * Accept a message if:
-				 *   (a) A primitive is active (PrimitiveActive == 1), OR
-				 *   (b) A URID table entry matches the header bytes.
-				 *
-				 * Per spec: "Each response will contain the URID of
-				 * PDU_ID_UNDEF until the application configures the
-				 * URID Table."  So we MUST accept messages during
-				 * active primitives even without a URID table.
-				 * ------------------------------------------------------- */
-				int accepted = 0;
-
-				// 1. Primitive acceptance: any non-echo msg during active CoP
-				if (c->PrimitiveActive) {
-					accepted = 1;
-					c->LastCoPrimTime = GetTickCount();
-					if (msg->DataSize >= 3) {
-						logmsg("RxThread: ACCEPT (primitive) hdr=0x%02X tgt=0x%02X src=0x%02X",
-							msg->Data[0], msg->Data[1], msg->Data[2]);
-					}
-				}
-
-				// 2. Software Filtering (if active)
-				if (!Cll_ResultAllowed(c, msg)) {
-					continue;
-				}
-
-				// 3. Match URID table (always try, even during primitive)
-				T_PDU_UINT32 matchedURID = PDU_ID_UNDEF;
-				if (msg->DataSize >= 3 && c->ActiveURID.NumEntries > 0) {
-					UNUM32 i;
-					for (i = 0; i < c->ActiveURID.NumEntries; i++) {
-						VPW_URID_ENTRY *e = &c->ActiveURID.pEntries[i];
-						if (e->IsCatchAll) {
-							matchedURID = e->UniqueRespIdentifier;
-							break;
-						}
-						if (msg->Data[0] == e->ExpectedHdrByte &&
-							msg->Data[1] == e->ExpectedTargetAddr &&
-							msg->Data[2] == e->ExpectedSrcAddr) {
-							matchedURID = e->UniqueRespIdentifier;
-							accepted = 1; /* URID match also accepts */
-							logmsg("RxThread: URID match [%u] id=0x%08X", i, matchedURID);
-							break;
-						}
-					}
-				}
-
-				// 4. Final drop: not an active primitive AND no URID match
-				if (!accepted) {
-					continue;
-				}
-
-				// 5. Build Result and Push
-				PDU_RESULT_DATA *res = (PDU_RESULT_DATA *)calloc(1, sizeof(PDU_RESULT_DATA));
-				if (!res) continue;
-
-				if (msg->DataSize > 0) {
-					res->pDataBytes = (T_PDU_UINT8 *)calloc(1, msg->DataSize);
-					if (res->pDataBytes) {
-						memcpy(res->pDataBytes, msg->Data, msg->DataSize);
-						res->NumDataBytes = msg->DataSize;
-					}
-				}
-
-				if (msg->DataSize >= 2) res->AcceptanceId = msg->Data[1];
-				res->UniqueRespIdentifier = matchedURID;
-
-				LARGE_INTEGER pc;
-				QueryPerformanceCounter(&pc);
-				res->TimestampFlags.NumFlagBytes = 4;
-				res->TimestampFlags.pFlagData = (T_PDU_UINT8 *)calloc(1, 4);
-				if (res->TimestampFlags.pFlagData) res->TimestampFlags.pFlagData[0] = 0x01;
-				res->StartMsgTimestamp = (T_PDU_TIMESTAMP)pc.QuadPart;
-
-				PDU_EVENT_ITEM *ev = (PDU_EVENT_ITEM *)calloc(1, sizeof(PDU_EVENT_ITEM));
-				if (!ev) {
-					if (res->TimestampFlags.pFlagData) free(res->TimestampFlags.pFlagData);
-					if (res->pDataBytes) free(res->pDataBytes);
-					free(res);
-					continue;
-				}
-
-				ev->ItemType = PDU_IT_RESULT;
-				ev->hCoPrimitive = c->LastCoPrimHandle;
-				ev->Timestamp = (T_PDU_TIMESTAMP)pc.QuadPart;
-				ev->pData = res;
-
-				if (!evq_push(&c->EvtQ, ev)) {
-					logmsg("RxThread: queue FULL, dropping event");
-					if (res->TimestampFlags.pFlagData) free(res->TimestampFlags.pFlagData);
-					if (res->pDataBytes) free(res->pDataBytes);
-					free(res);
-					free(ev);
-				}
-				else {
-					logmsg("RxThread: pushed RESULT ev=%p hCoPrim=%lu URID=0x%08X", 
-						ev, ev->hCoPrimitive, matchedURID);
-					// Handle Primitive Completion
-					if (c->PrimitiveActive) {
-						c->ResultCount++;
-						logmsg("RxThread: result %d/%d for hCoPrim=%lu",
-							c->ResultCount, c->ExpectedResults, c->LastCoPrimHandle);
-						if (c->ExpectedResults > 0 && c->ResultCount >= c->ExpectedResults) {
-							logmsg("RxThread: primitive FINISHED after %d results", c->ResultCount);
-							T_PDU_UINT32 finishedHandle = c->LastCoPrimHandle;
-							PDU_EVENT_ITEM *evFin = (PDU_EVENT_ITEM *)calloc(1, sizeof(PDU_EVENT_ITEM));
-							T_PDU_UINT32 *pStatus = (T_PDU_UINT32 *)calloc(1, sizeof(T_PDU_UINT32));
-							if (evFin && pStatus) {
-								*pStatus = PDU_COPST_FINISHED;
-								evFin->ItemType = PDU_IT_STATUS;
-								evFin->hCoPrimitive = finishedHandle;
-								evFin->pData = pStatus;
-								evq_push(&c->EvtQ, evFin);
-							}
-							c->PrimitiveActive = 0;
-						}
-					}
-					if (g.EventCallback) {
-						g.EventCallback(PDU_EVT_DATA_AVAILABLE, 1, (T_PDU_UINT32)(c - g.Connections), NULL, g.pCallbackUserData);
-					}
-				}
-			}
-		}
-		else if (ret == J2534_ERR_BUFFER_EMPTY || (ret == J2534_STATUS_NOERROR && numMsgs == 0)) {
-			Sleep(5);
-		}
-		else {
-			logmsg("RxThread: pfReadMsgs error %ld", ret);
-			Sleep(20);
-		}
-	}
-
-	logmsg("RxThread Proc EXIT c=%p", c);
-	return 0;
-}
-
-static void StartRxThread(PDU_CONN_STATE *c)
-{
-	logmsg("StartRxThread: enabled c=%p", c);
-	c->RxThreadRun = 1;
-	c->hRxThread = (HANDLE)_beginthreadex(NULL, 0, RxThreadProc, c, 0, NULL);
-	if (c->hRxThread == NULL) {
-		logmsg("StartRxThread: FAILED errno=%d", errno);
-		c->RxThreadRun = 0;
-	}
-	else {
-		logmsg("StartRxThread: hRxThread=%p OK", c->hRxThread);
-	}
-}
-
-
-static void StopRxThread(PDU_CONN_STATE *c)
-{
-	if (c->hRxThread) {
-		c->RxThreadRun = 0;
-		WaitForSingleObject(c->hRxThread, 2000);
-		CloseHandle(c->hRxThread);
-		c->hRxThread = NULL;
-	}
+    /* 9.4.28.7.3: Unknown ECU handling via PDU_ID_UNDEF catch-all entry */
+    if (hasCatchAll) {
+        if (pMatchedUrid) *pMatchedUrid = PDU_ID_UNDEF;
+        return 1;
+    }
+    return 0;
 }
 
 /* =========================================================================
-* smj2534.dll loader
-* ====================================================================== */
-static int LoadJ2534(void)
+ * Software & Hardware Message Filtering (9.5.13 Figure 27)
+ * ========================================================================= */
+static void EnsureHardwarePassAllFilter(void)
 {
-	LOG1("ENTER, g.MdiPath = %s", g.MdiPath);
+    PASSTHRU_MSG mask;
+    PASSTHRU_MSG pat;
+    unsigned long fid = 0;
+    long ret;
 
-	char jpath[MAX_PATH];
-	LOG0("Copying g.MdiPath into jpath");
-	strncpy_s(jpath, MAX_PATH, g.MdiPath, _TRUNCATE);
+    if (!g.VpwChannelOpen || g.VpwChannelID == (unsigned long)-1) return;
+    if (g.VpwPassAllFilterID != (unsigned long)-1) return;
 
-	LOG1("Searching for last slash in %s", jpath);
-	char *slash = strrchr(jpath, '\\');
+    if (g.pfIoctl) {
+        g.pfIoctl(g.VpwChannelID, IOCTL_CLEAR_MSG_FILTERS, NULL, NULL);
+    }
 
-	if (slash) {
-		LOG1("Slash found at offset %ld � replacing filename with smj2534.dll",
-			(long)(slash - jpath));
-		strcpy_s(slash + 1, MAX_PATH - (slash - jpath) - 1, "smj2534.dll");
-	}
-	else {
-		LOG0("No slash found � using smj2534.dll in current directory");
-		strcpy_s(jpath, MAX_PATH, "smj2534.dll");
-	}
+    memset(&mask, 0, sizeof(mask));
+    memset(&pat, 0, sizeof(pat));
+    mask.ProtocolID = J2534_J1850VPW;
+    pat.ProtocolID = J2534_J1850VPW;
+    mask.DataSize = 1;
+    pat.DataSize = 1;
+    mask.Data[0] = 0x00;
+    pat.Data[0] = 0x00;
 
-	LOG1("Attempting LoadLibraryA on %s", jpath);
-	g.hJ2534Dll = LoadLibraryA(jpath);
+    ret = g.pfStartFilter(g.VpwChannelID, J2534_PASS_FILTER, &mask, &pat, NULL, &fid);
+    logmsg("EnsureHardwarePassAllFilter: ret=%ld fid=%lu", ret, fid);
+    if (ret == J2534_STATUS_NOERROR) {
+        g.VpwPassAllFilterID = fid;
+    }
+}
 
-	if (!g.hJ2534Dll) {
-		DWORD err = GetLastError();
-		LOG1("LoadLibraryA FAILED, GetLastError = %lu", err);
-		return 0;
-	}
+/*
+ * 9.5.13.1 Figure 27 MSG_FILTER block diagram:
+ * - If client overrode filters via START/STOP/CLEAR_MSG_FILTER:
+ *   * If 0 filters remain (e.g. after CLEAR_MSG_FILTER), block or pass?
+ *     Note: In Tech2Win (mdi2_shim.log lines 313-317), CLEAR_MSG_FILTER is immediately
+ *     followed by START_MSG_FILTER; if no pass filters are configured, pass unless blocked;
+ *     if >= 1 pass filters exist, frame MUST match at least one PASS filter AND zero BLOCK filters!
+ * - If client did NOT override filters, auto-filtering is handled by MatchURID.
+ */
+static int Cll_PassSoftwareFilters(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg)
+{
+    UNUM32 i, j;
+    int hasPassFilter = 0;
+    int passMatched = 0;
 
-	LOG0("LoadLibraryA succeeded, resolving exports");
+    if (!c || !msg) return 0;
+    if (!c->FilterOverrideByIoCtl) return 1;
+    if (!c->pActiveFilters || !c->pActiveFilters->pFilterData || c->pActiveFilters->NumFilterEntries == 0) {
+        return 1;
+    }
 
-#define GP(name, type, field) \
+    for (i = 0; i < c->pActiveFilters->NumFilterEntries; i++) {
+        const PDU_IO_FILTER_DATA *f = &c->pActiveFilters->pFilterData[i];
+        UNUM32 cmpSz = f->FilterCompareSize;
+        int match = 1;
+        int isPass = (f->FilterType == PDU_FLT_PASS || f->FilterType == PDU_FLT_PASS_UUDT);
+        int isBlock = (f->FilterType == PDU_FLT_BLOCK || f->FilterType == PDU_FLT_BLOCK_UUDT);
+
+        if (!isPass && !isBlock) continue;
+        if (isPass) hasPassFilter = 1;
+
+        if (cmpSz > 12) cmpSz = 12;
+        if (msg->DataSize < cmpSz) {
+            match = 0;
+        } else {
+            for (j = 0; j < cmpSz; j++) {
+                if ((msg->Data[j] & f->FilterMaskMessage[j]) !=
+                    (f->FilterPatternMessage[j] & f->FilterMaskMessage[j])) {
+                    match = 0;
+                    break;
+                }
+            }
+        }
+
+        if (match) {
+            if (isBlock) {
+                /* 9.5.13: Messages matching a pass filter are still blocked by a block filter */
+                return 0;
+            }
+            if (isPass) {
+                passMatched = 1;
+            }
+        }
+    }
+
+    return hasPassFilter ? passMatched : 1;
+}
+
+/* =========================================================================
+ * ComPrimitive Lifecycle, ExpectedResponse Matching & J1850 Framing
+ * ========================================================================= */
+static void RecordFinishedCoP(PDU_CONN_STATE *c, UNUM32 hCoP, T_PDU_STATUS finalState)
+{
+    UNUM32 idx;
+    if (!c || hCoP == 0 || hCoP == PDU_HANDLE_UNDEF) return;
+    idx = c->FinishedRingIdx % FINISHED_COP_RING_SZ;
+    c->FinishedRing[idx].hCoP = hCoP;
+    c->FinishedRing[idx].FinalState = finalState;
+    c->FinishedRingIdx++;
+}
+
+static int LookupFinishedCoP(PDU_CONN_STATE *c, UNUM32 hCoP, T_PDU_STATUS *pState)
+{
+    UNUM32 i;
+    if (!c) return 0;
+    for (i = 0; i < FINISHED_COP_RING_SZ; i++) {
+        if (c->FinishedRing[i].hCoP == hCoP) {
+            if (pState) *pState = c->FinishedRing[i].FinalState;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void FreeCoPSlot(COP_SLOT *cop)
+{
+    UNUM32 i;
+    if (!cop) return;
+    if (cop->pCoPData) {
+        free(cop->pCoPData);
+        cop->pCoPData = NULL;
+    }
+    if (cop->pExpResp) {
+        for (i = 0; i < cop->NumExpResp; i++) {
+            if (cop->pExpResp[i].pMaskData) free(cop->pExpResp[i].pMaskData);
+            if (cop->pExpResp[i].pPatternData) free(cop->pExpResp[i].pPatternData);
+            if (cop->pExpResp[i].pUniqueRespIds) free(cop->pExpResp[i].pUniqueRespIds);
+        }
+        free(cop->pExpResp);
+        cop->pExpResp = NULL;
+    }
+    memset(cop, 0, sizeof(COP_SLOT));
+}
+
+static void CancelAllCoPs(PDU_CONN_STATE *c, int emitEvents, CB_BATCH *cbs)
+{
+    int i;
+    if (!c) return;
+    for (i = 0; i < MAX_COPS_PER_CLL; i++) {
+        COP_SLOT *cop = &c->CoPs[i];
+        if (!cop->InUse) continue;
+        RecordFinishedCoP(c, cop->hCoP, PDU_COPST_CANCELLED);
+        if (emitEvents) {
+            PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_CANCELLED, cbs);
+        }
+        FreeCoPSlot(cop);
+    }
+}
+
+/* 11.1.4.18.2 - 11.1.4.18.5 Expected Response Matching */
+static int MatchExpectedResponse(const COP_SLOT *cop, int rawMode, UNUM32 urid,
+                                 const UNUM8 *payload, UNUM32 payloadLen,
+                                 UNUM32 *pAcceptanceId, UNUM32 *pResponseType)
+{
+    UNUM32 i, b, u;
+    if (!cop) return 0;
+
+    /* RawMode fallback when NumPossibleExpectedResponses == 0 */
+    if (cop->NumExpResp == 0 || !cop->pExpResp) {
+        if (rawMode) {
+            if (pAcceptanceId) *pAcceptanceId = 0;
+            if (pResponseType) *pResponseType = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    for (i = 0; i < cop->NumExpResp; i++) {
+        const PDU_EXP_RESP_DATA *er = &cop->pExpResp[i];
+        int uridOk = 1;
+        int bytesOk = 1;
+
+        /* 11.1.4.18.2: Filter by pUniqueRespIds if NumUniqueRespIds > 0 */
+        if (er->NumUniqueRespIds > 0 && er->pUniqueRespIds) {
+            uridOk = 0;
+            for (u = 0; u < er->NumUniqueRespIds; u++) {
+                if (er->pUniqueRespIds[u] == urid) {
+                    uridOk = 1;
+                    break;
+                }
+            }
+            if (!uridOk) continue;
+        }
+
+        /* 11.1.4.18.3(a): If received bytes < NumMaskPatternBytes -> no match */
+        if (payloadLen < er->NumMaskPatternBytes) {
+            continue;
+        }
+
+        /* 11.1.4.18.3(b/c): Compare initial NumMaskPatternBytes using mask */
+        if (er->NumMaskPatternBytes > 0 && er->pMaskData && er->pPatternData) {
+            for (b = 0; b < er->NumMaskPatternBytes; b++) {
+                if ((payload[b] & er->pMaskData[b]) != (er->pPatternData[b] & er->pMaskData[b])) {
+                    bytesOk = 0;
+                    break;
+                }
+            }
+        }
+
+        if (bytesOk) {
+            if (pAcceptanceId) *pAcceptanceId = er->AcceptanceId;
+            if (pResponseType) *pResponseType = er->ResponseType;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Build J2534 VPW TX frame (RawMode vs Non-Raw Mode 9.2.6.3.5 / Ghidra FUN_10020870) */
+static int BuildVpwTxMsg(PDU_CONN_STATE *c, const CP_SNAPSHOT *snap,
+                         const UNUM8 *data, UNUM32 len, PASSTHRU_MSG *outMsg)
+{
+    UNUM32 pos = 0;
+    if (!c || !outMsg) return 0;
+    memset(outMsg, 0, sizeof(PASSTHRU_MSG));
+    outMsg->ProtocolID = J2534_J1850VPW;
+    outMsg->TxFlags = 0;
+
+    if (c->RawMode || snap->HeaderFormatJ1850 == 0) {
+        if (len > J2534_MAX_DATA_SIZE) return 0;
+        if (len > 0 && data) memcpy(outMsg->Data, data, len);
+        outMsg->DataSize = len;
+        return 1;
+    }
+
+    /* Non-Raw Mode: construct J1850 header from ComParams */
+    if (snap->HeaderFormatJ1850 == 1) {
+        if (len + 1 > J2534_MAX_DATA_SIZE) return 0;
+        outMsg->Data[pos++] = (snap->RequestAddrMode == 2) ? snap->FuncReqHdr : snap->PhysReqHdr;
+    } else if (snap->HeaderFormatJ1850 == 2) {
+        if (len + 2 > J2534_MAX_DATA_SIZE) return 0;
+        outMsg->Data[pos++] = (snap->RequestAddrMode == 2) ? snap->FuncReqHdr : snap->PhysReqHdr;
+        outMsg->Data[pos++] = (snap->RequestAddrMode == 2) ? snap->FuncReqTgt : snap->PhysReqTgt;
+    } else {
+        /* Default 3-byte J1850 header (CP_HeaderFormatJ1850 == 3) */
+        if (len + 3 > J2534_MAX_DATA_SIZE) return 0;
+        outMsg->Data[pos++] = (snap->RequestAddrMode == 2) ? snap->FuncReqHdr : snap->PhysReqHdr;
+        outMsg->Data[pos++] = (snap->RequestAddrMode == 2) ? snap->FuncReqTgt : snap->PhysReqTgt;
+        outMsg->Data[pos++] = snap->TesterSrcAddr;
+    }
+
+    if (len > 0 && data) {
+        memcpy(&outMsg->Data[pos], data, len);
+        pos += len;
+    }
+    outMsg->DataSize = pos;
+    return 1;
+}
+
+/* Execute one transmit cycle for a CoP (called under GlobalLock) */
+static long TransmitCoPFrame(PDU_CONN_STATE *c, COP_SLOT *cop)
+{
+    PASSTHRU_MSG tx;
+    unsigned long numMsgs = 1;
+    long ret;
+
+    if (!g.VpwChannelOpen || g.VpwChannelID == (unsigned long)-1 || !g.pfWriteMsgs) {
+        return -1;
+    }
+    if (!BuildVpwTxMsg(c, &cop->Snap, cop->pCoPData, cop->CoPDataSize, &tx)) {
+        return -1;
+    }
+
+    logmsg("TX CLL=%u hCoP=%u len=%lu [%02X %02X %02X %02X]",
+        c->hCLL, cop->hCoP, tx.DataSize,
+        tx.Data[0], tx.Data[1], tx.Data[2], tx.Data[3]);
+
+    ret = g.pfWriteMsgs(g.VpwChannelID, &tx, &numMsgs, 100);
+    logmsg("TX pfWriteMsgs ret=%ld numMsgs=%lu", ret, numMsgs);
+    if (ret == J2534_STATUS_NOERROR) {
+        cop->TxMsgDoneTimestampUs = GetTimestampUs();
+    }
+    return ret;
+}
+
+/* Process pending IDLE/WAITING CoPs and timeouts (called under GlobalLock) */
+static void StepCllPrimitives(PDU_CONN_STATE *c, pdu_u64 nowUs, CB_BATCH *cbs)
+{
+    int i;
+    int txBlocked;
+
+    if (!c || !c->InUse || c->CllState == PDU_CLLST_OFFLINE) return;
+
+    txBlocked = c->TxQueueSuspended ||
+                (g.LockedTxCLL != 0 && g.LockedTxCLL != c->hCLL);
+
+    /* 1. Handle Tester Present if COMM_STARTED and enabled (Table 4 & 9.2.6.3.2(e)) */
+    if (!txBlocked && !c->RawMode && c->CllState == PDU_CLLST_COMM_STARTED) {
+        UNUM32 tpEnable = CpBuffer_GetU32(&c->ActiveCP, CP_TesterPresentHandling, 0);
+        if (tpEnable != 0 && nowUs >= c->NextTesterPresentUs) {
+            PDU_PARAM_ITEM *tpMsgIt = CpBuffer_Find(&c->ActiveCP, CP_TesterPresentMessage);
+            UNUM32 tpIntervalUs = CpBuffer_GetU32(&c->ActiveCP, CP_TesterPresentTime, 3000000UL);
+            if (tpMsgIt && tpMsgIt->ComParamDataType == PDU_PT_BYTEFIELD && tpMsgIt->pComParamData) {
+                PDU_PARAM_BYTEFIELD_DATA *bf = (PDU_PARAM_BYTEFIELD_DATA *)tpMsgIt->pComParamData;
+                if (bf->ParamActLen > 0 && bf->pDataArray && g.VpwChannelOpen && g.pfWriteMsgs) {
+                    CP_SNAPSHOT tpSnap;
+                    PASSTHRU_MSG tx;
+                    unsigned long num = 1;
+                    BuildCpSnapshot(&tpSnap, &c->WorkingCP, &c->ActiveCP, 0);
+                    if (CpBuffer_GetU32(&c->ActiveCP, CP_TesterPresentAddrMode, 1) == 1) {
+                        tpSnap.RequestAddrMode = 2; /* Functional */
+                    }
+                    if (BuildVpwTxMsg(c, &tpSnap, bf->pDataArray, bf->ParamActLen, &tx)) {
+                        g.pfWriteMsgs(g.VpwChannelID, &tx, &num, 50);
+                    }
+                }
+            }
+            c->NextTesterPresentUs = nowUs + (tpIntervalUs > 0 ? tpIntervalUs : 3000000UL);
+        }
+    }
+
+    /* 2. Check active EXECUTING / WAITING CoPs for RX timeouts & periodic intervals */
+    for (i = 0; i < MAX_COPS_PER_CLL; i++) {
+        COP_SLOT *cop = &c->CoPs[i];
+        if (!cop->InUse) continue;
+
+        /* DELAY completion */
+        if (cop->CoPType == PDU_COPT_DELAY && cop->State == PDU_COPST_EXECUTING) {
+            if (nowUs >= cop->NextActionUs) {
+                RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                FreeCoPSlot(cop);
+            }
+            continue;
+        }
+
+        /* RX timeout check on WaitingForRx */
+        if (cop->WaitingForRx && cop->RxDeadlineUs > 0 && nowUs >= cop->RxDeadlineUs) {
+            cop->WaitingForRx = 0;
+
+            if (cop->NumReceiveCycles == -2) {
+                /* Table 9 IS-MULTIPLE (-2): >=1 response finishes with NO error; 0 responses -> RX_TIMEOUT */
+                if (cop->RecvCount == 0) {
+                    PushCllErrorEvent(c, cop->hCoP, cop->pCoPTag, PDU_ERR_EVT_RX_TIMEOUT, 0, cbs);
+                }
+            } else if (cop->NumReceiveCycles == -1) {
+                /* CyclicRespTimeout expired -> transition to FINISHED (Table 9) */
+            } else {
+                /* Finite NumReceiveCycles not reached before P2Max -> RX_TIMEOUT */
+                if (cop->RecvCount < cop->NumReceiveCycles) {
+                    PushCllErrorEvent(c, cop->hCoP, cop->pCoPTag, PDU_ERR_EVT_RX_TIMEOUT, 0, cbs);
+                }
+            }
+
+            /* Check if periodic send continues (Table 6 & Table 9) */
+            if (cop->NumSendCycles == -1 ||
+                (cop->NumSendCycles > 1 && cop->SendCyclesDone < cop->NumSendCycles)) {
+                cop->State = PDU_COPST_WAITING;
+                PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_WAITING, cbs);
+                cop->NextActionUs = nowUs + ((pdu_u64)cop->TimeMs * ((pdu_u64)1000));
+            } else {
+                if (cop->CoPType == PDU_COPT_STARTCOMM && c->CllState != PDU_CLLST_COMM_STARTED) {
+                    c->CllState = PDU_CLLST_COMM_STARTED;
+                    c->NextTesterPresentUs = nowUs;
+                    PushCllStatusEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_CLLST_COMM_STARTED, cbs);
+                }
+                RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                FreeCoPSlot(cop);
+            }
+            continue;
+        }
+
+        /* Periodic WAITING -> next send cycle */
+        if (cop->State == PDU_COPST_WAITING && !txBlocked && nowUs >= cop->NextActionUs) {
+            long txRet;
+            cop->State = PDU_COPST_EXECUTING;
+            if (!c->SuppressExecuting) {
+                PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_EXECUTING, cbs);
+            }
+            cop->RecvCount = 0;
+            txRet = TransmitCoPFrame(c, cop);
+            cop->SendCyclesDone++;
+
+            if (txRet != J2534_STATUS_NOERROR) {
+                PushCllErrorEvent(c, cop->hCoP, cop->pCoPTag,
+                    (txRet == J2534_ERR_DEVICE_NOT_CONNECTED) ? PDU_ERR_EVT_LOST_COMM_TO_VCI : PDU_ERR_EVT_TX_ERROR,
+                    (UNUM32)txRet, cbs);
+            }
+
+            if (cop->NumReceiveCycles == 0) {
+                if (cop->NumSendCycles == -1 || cop->SendCyclesDone < cop->NumSendCycles) {
+                    cop->State = PDU_COPST_WAITING;
+                    PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_WAITING, cbs);
+                    cop->NextActionUs = nowUs + ((pdu_u64)cop->TimeMs * ((pdu_u64)1000));
+                } else {
+                    RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                    PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                    FreeCoPSlot(cop);
+                }
+            } else {
+                UNUM32 toUs = (cop->NumReceiveCycles == -1) ? cop->Snap.CyclicRespTimeoutUs : cop->Snap.P2MaxUs;
+                cop->WaitingForRx = 1;
+                cop->RxDeadlineUs = (toUs > 0) ? (nowUs + toUs) : 0;
+            }
+            continue;
+        }
+
+        /* Start IDLE primitives */
+        if (cop->State == PDU_COPST_IDLE) {
+            if (cop->CoPType == PDU_COPT_UPDATEPARAM) {
+                cop->State = PDU_COPST_EXECUTING;
+                if (!c->SuppressExecuting) {
+                    PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_EXECUTING, cbs);
+                }
+                PromoteWorkingComParams(c, cbs);
+                Cll_SyncURID(c);
+                EnsureHardwarePassAllFilter();
+                if (c->CllState == PDU_CLLST_COMM_STARTED &&
+                    CpBuffer_GetU32(&c->ActiveCP, CP_TesterPresentHandling, 0) != 0) {
+                    c->NextTesterPresentUs = nowUs; /* Table 4 NOTE 1: send immediately */
+                }
+                RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                FreeCoPSlot(cop);
+                continue;
+            }
+
+            if (cop->CoPType == PDU_COPT_RESTORE_PARAM) {
+                cop->State = PDU_COPST_EXECUTING;
+                if (!c->SuppressExecuting) {
+                    PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_EXECUTING, cbs);
+                }
+                CpBuffer_Copy(&c->WorkingCP, &c->ActiveCP, 0);
+                RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                FreeCoPSlot(cop);
+                continue;
+            }
+
+            if (cop->CoPType == PDU_COPT_DELAY) {
+                if (txBlocked) continue;
+                cop->State = PDU_COPST_EXECUTING;
+                if (!c->SuppressExecuting) {
+                    PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_EXECUTING, cbs);
+                }
+                if (cop->TimeMs == 0) {
+                    RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                    PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                    FreeCoPSlot(cop);
+                } else {
+                    cop->NextActionUs = nowUs + ((pdu_u64)cop->TimeMs * ((pdu_u64)1000));
+                }
+                continue;
+            }
+
+            if (cop->CoPType == PDU_COPT_STOPCOMM) {
+                UNUM32 myHandle = cop->hCoP;
+                void *myTag = cop->pCoPTag;
+                int j;
+
+                if (txBlocked) continue;
+                cop->State = PDU_COPST_EXECUTING;
+                if (!c->SuppressExecuting) {
+                    PushCllStatusEvent(c, myHandle, myTag, PDU_COPST_EXECUTING, cbs);
+                }
+                if (cop->NumSendCycles != 0 && cop->CoPDataSize > 0 && cop->pCoPData) {
+                    TransmitCoPFrame(c, cop);
+                }
+
+                /* Table 8: Cancel all other queued/executing ComPrimitives & return CLL to ONLINE */
+                for (j = 0; j < MAX_COPS_PER_CLL; j++) {
+                    if (j == i || !c->CoPs[j].InUse) continue;
+                    RecordFinishedCoP(c, c->CoPs[j].hCoP, PDU_COPST_CANCELLED);
+                    PushCllStatusEvent(c, c->CoPs[j].hCoP, c->CoPs[j].pCoPTag, PDU_COPST_CANCELLED, cbs);
+                    FreeCoPSlot(&c->CoPs[j]);
+                }
+
+                if (c->CllState != PDU_CLLST_ONLINE) {
+                    c->CllState = PDU_CLLST_ONLINE;
+                    PushCllStatusEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_CLLST_ONLINE, cbs);
+                }
+                RecordFinishedCoP(c, myHandle, PDU_COPST_FINISHED);
+                PushCllStatusEvent(c, myHandle, myTag, PDU_COPST_FINISHED, cbs);
+                FreeCoPSlot(cop);
+                continue;
+            }
+
+            if (cop->CoPType == PDU_COPT_STARTCOMM) {
+                if (cop->NumSendCycles != 0 && txBlocked) continue;
+                cop->State = PDU_COPST_EXECUTING;
+                if (!c->SuppressExecuting) {
+                    PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_EXECUTING, cbs);
+                }
+
+                if (cop->NumSendCycles != 0 && cop->CoPDataSize > 0 && cop->pCoPData) {
+                    long txRet = TransmitCoPFrame(c, cop);
+                    cop->SendCyclesDone = 1;
+                    if (txRet != J2534_STATUS_NOERROR) {
+                        PushCllErrorEvent(c, cop->hCoP, cop->pCoPTag, PDU_ERR_EVT_TX_ERROR, (UNUM32)txRet, cbs);
+                    }
+                    if (cop->NumReceiveCycles != 0) {
+                        cop->WaitingForRx = 1;
+                        cop->RxDeadlineUs = (cop->Snap.P2MaxUs > 0) ? (nowUs + cop->Snap.P2MaxUs) : (nowUs + ((pdu_u64)100000));
+                        continue;
+                    }
+                }
+
+                if (c->CllState != PDU_CLLST_COMM_STARTED) {
+                    c->CllState = PDU_CLLST_COMM_STARTED;
+                    c->NextTesterPresentUs = nowUs;
+                    PushCllStatusEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_CLLST_COMM_STARTED, cbs);
+                }
+                RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                FreeCoPSlot(cop);
+                continue;
+            }
+
+            if (cop->CoPType == PDU_COPT_SENDRECV) {
+                /* Case A: Receive-Only (NumSendCycles == 0, NumReceiveCycles != 0) — 9.2.5 / 9.4.13 note: RX is NOT blocked by TX locks! */
+                if (cop->NumSendCycles == 0) {
+                    cop->State = PDU_COPST_EXECUTING;
+                    cop->InRecvOnlyMode = 1;
+                    if (!c->SuppressExecuting) {
+                        PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_EXECUTING, cbs);
+                    }
+                    if (cop->NumReceiveCycles == 0) {
+                        RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                        PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                        FreeCoPSlot(cop);
+                    } else if (cop->NumReceiveCycles == -1) {
+                        /* Infinite receive: only arm timer if CP_CyclicRespTimeout > 0 */
+                        cop->WaitingForRx = (cop->Snap.CyclicRespTimeoutUs > 0) ? 1 : 0;
+                        cop->RxDeadlineUs = (cop->Snap.CyclicRespTimeoutUs > 0) ? (nowUs + cop->Snap.CyclicRespTimeoutUs) : 0;
+                    } else {
+                        UNUM32 toUs = cop->Snap.P2MaxUs;
+                        cop->WaitingForRx = (toUs > 0) ? 1 : 0;
+                        cop->RxDeadlineUs = (toUs > 0) ? (nowUs + toUs) : 0;
+                    }
+                    continue;
+                }
+
+                /* Case B & C: Send-Only (NumRecv == 0) or Send-and-Receive (NumRecv != 0) */
+                if (txBlocked) continue;
+
+                cop->State = PDU_COPST_EXECUTING;
+                if (!c->SuppressExecuting) {
+                    PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_EXECUTING, cbs);
+                }
+
+                {
+                    long txRet = TransmitCoPFrame(c, cop);
+                    cop->SendCyclesDone++;
+
+                    if (txRet != J2534_STATUS_NOERROR) {
+                        PushCllErrorEvent(c, cop->hCoP, cop->pCoPTag,
+                            (txRet == J2534_ERR_DEVICE_NOT_CONNECTED) ? PDU_ERR_EVT_LOST_COMM_TO_VCI : PDU_ERR_EVT_TX_ERROR,
+                            (UNUM32)txRet, cbs);
+                        RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                        PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                        FreeCoPSlot(cop);
+                        continue;
+                    }
+                }
+
+                if (cop->NumReceiveCycles == 0) {
+                    /* Table 9 SEND ONLY: never steals RX frames; finishes immediately if all send cycles done! */
+                    if (cop->NumSendCycles == -1 || cop->SendCyclesDone < cop->NumSendCycles) {
+                        cop->State = PDU_COPST_WAITING;
+                        PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_WAITING, cbs);
+                        cop->NextActionUs = nowUs + ((pdu_u64)cop->TimeMs * ((pdu_u64)1000));
+                    } else {
+                        RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                        PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                        FreeCoPSlot(cop);
+                    }
+                } else {
+                    UNUM32 toUs = (cop->NumReceiveCycles == -1 && cop->Snap.CyclicRespTimeoutUs > 0)
+                        ? cop->Snap.CyclicRespTimeoutUs
+                        : cop->Snap.P2MaxUs;
+                    cop->WaitingForRx = 1;
+                    cop->RxDeadlineUs = (toUs > 0) ? (nowUs + toUs) : (nowUs + ((pdu_u64)100000));
+                }
+            }
+        }
+    }
+}
+
+/* Dispatch one received J2534 message onto a CLL (called under GlobalLock) */
+static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 nowUs, CB_BATCH *cbs)
+{
+    int isEcho;
+    int pass;
+    int i;
+    UNUM32 urid = PDU_ID_UNDEF;
+    UNUM8 testerAddr;
+    UNUM32 hdrBytes = 0;
+    const UNUM8 *payloadPtr;
+    UNUM32 payloadLen;
+    COP_SLOT *boundCop = NULL;
+    UNUM32 matchedAccId = 0;
+    UNUM32 matchedRespType = 0;
+    PDU_RESULT_DATA *res;
+    PDU_EVENT_ITEM *ev;
+
+    if (!c || !c->InUse || c->CllState == PDU_CLLST_OFFLINE) return;
+    if (!msg || msg->DataSize == 0) return;
+
+    isEcho = (msg->RxStatus & (TX_MSG_TYPE | TX_INDICATION)) != 0;
+    if (isEcho) {
+        UNUM32 lb = CpBuffer_GetU32(&c->ActiveCP, CP_Loopback, g.PhysLoopback);
+        UNUM32 txInd = CpBuffer_GetU32(&c->ActiveCP, CP_TransmitIndEnable, g.PhysTransmitInd);
+        if (!lb && !txInd) return;
+    } else {
+        /* 9.5.13: Pass/Block filters apply to received messages, not indications/loopbacks */
+        if (!Cll_PassSoftwareFilters(c, msg)) {
+            return;
+        }
+    }
+
+    testerAddr = (UNUM8)(CpBuffer_GetU32(&c->ActiveCP, CP_TesterSourceAddress, 0xF1UL) & 0xFF);
+    if (!isEcho && !MatchURID(c, msg->Data, (UNUM32)msg->DataSize, testerAddr, &urid)) {
+        return;
+    }
+
+    if (!c->RawMode) {
+        UNUM32 hf = CpBuffer_GetU32(&c->ActiveCP, CP_HeaderFormatJ1850, 3UL);
+        if (hf <= 3 && msg->DataSize > hf) {
+            hdrBytes = hf;
+        } else if (msg->DataSize >= 3) {
+            hdrBytes = 3;
+        }
+    }
+    payloadPtr = msg->Data + hdrBytes;
+    payloadLen = (UNUM32)msg->DataSize - hdrBytes;
+
+    /*
+     * Table 9 & 9.4.28.7.2(c) Binding Priority:
+     * Pass 0: Active SendRecv / StartComm CoPs (NumSendCycles != 0, NumReceiveCycles != 0, !InRecvOnlyMode)
+     * Pass 1: Active RecvOnly CoPs (NumSendCycles == 0 or InRecvOnlyMode, NumReceiveCycles != 0)
+     */
+    for (pass = 0; pass < 2 && !boundCop; pass++) {
+        for (i = 0; i < MAX_COPS_PER_CLL; i++) {
+            COP_SLOT *cop = &c->CoPs[i];
+            int isRecvOnlySlot;
+            if (!cop->InUse || cop->State != PDU_COPST_EXECUTING) continue;
+            if (cop->NumReceiveCycles == 0) continue; /* NEVER bind RX to SendOnly! */
+            if (cop->CoPType != PDU_COPT_SENDRECV && cop->CoPType != PDU_COPT_STARTCOMM) continue;
+
+            isRecvOnlySlot = (cop->NumSendCycles == 0 || cop->InRecvOnlyMode);
+            if ((pass == 0 && isRecvOnlySlot) || (pass == 1 && !isRecvOnlySlot)) continue;
+
+            if (MatchExpectedResponse(cop, c->RawMode, urid, payloadPtr, payloadLen,
+                                      &matchedAccId, &matchedRespType)) {
+                boundCop = cop;
+                break;
+            }
+        }
+    }
+
+    if (!boundCop) {
+        return; /* Table 9: Unbound messages are discarded */
+    }
+
+    /* Check Negative Response 0x7F RC78 (ResponsePending) timer extension if enabled */
+    if (!isEcho && payloadLen >= 3 && payloadPtr[0] == 0x7F && payloadPtr[2] == 0x78) {
+        UNUM32 rc78Hdl = CpBuffer_GetU32(&c->ActiveCP, CP_RC78Handling, 0);
+        if (rc78Hdl != 0 && boundCop->WaitingForRx) {
+            UNUM32 p2StarUs = CpBuffer_GetU32(&c->ActiveCP, CP_P2Star, 5000000UL);
+            boundCop->RxDeadlineUs = nowUs + p2StarUs;
+            return;
+        }
+    }
+
+    /* Respect MaxRxBufferSize if set via PDU_IOCTL_SET_BUFFER_SIZE */
+    if (c->MaxRxBufferSize > 0 && payloadLen > c->MaxRxBufferSize) {
+        payloadLen = c->MaxRxBufferSize;
+    }
+
+    /* Construct PDU_RESULT_DATA (11.1.4.11.4 & Annex D.2) */
+    res = (PDU_RESULT_DATA *)calloc(1, sizeof(PDU_RESULT_DATA));
+    if (!res) return;
+
+    res->RxFlag.NumFlagBytes = 4;
+    res->RxFlag.pFlagData = (UNUM8 *)calloc(1, 4);
+    if (!res->RxFlag.pFlagData) { free(res); return; }
+    if (isEcho) {
+        /* Table D.5 RxFlag byte 0 bit 1 = TX_INDICATION (0x02) */
+        res->RxFlag.pFlagData[0] |= 0x02;
+    }
+    if (msg->RxStatus & RX_BREAK) {
+        res->RxFlag.pFlagData[3] |= 0x04;
+    }
+
+    res->UniqueRespIdentifier = urid;
+    res->AcceptanceId = matchedAccId;
+
+    res->TimestampFlags.NumFlagBytes = 4;
+    res->TimestampFlags.pFlagData = (UNUM8 *)calloc(1, 4);
+    if (!res->TimestampFlags.pFlagData) {
+        free(res->RxFlag.pFlagData);
+        free(res);
+        return;
+    }
+    res->StartMsgTimestamp = GetTimestampUs();
+    res->TxMsgDoneTimestamp = boundCop->TxMsgDoneTimestampUs;
+    /* Table D.7 TimestampFlag: Byte 0 Bit 6 (0x40) = StartMsgTimestamp, Bit 7 (0x80) = TxMsgDoneTimestamp */
+    res->TimestampFlags.pFlagData[0] = 0x40;
+    if (boundCop->TxMsgDoneTimestampUs != 0) {
+        res->TimestampFlags.pFlagData[0] |= 0x80;
+    }
+
+    /* 11.1.4.12 PDU_EXTRA_INFO when ENABLE_EXTRA_INFO (TxFlag byte 0 bit 5 = 0x20) is set */
+    if (boundCop->EnableExtraInfo && !c->RawMode && hdrBytes > 0) {
+        PDU_EXTRA_INFO *ex = (PDU_EXTRA_INFO *)calloc(1, sizeof(PDU_EXTRA_INFO));
+        if (ex) {
+            ex->NumHeaderBytes = hdrBytes;
+            ex->pHeaderBytes = (UNUM8 *)calloc(1, hdrBytes);
+            if (ex->pHeaderBytes) {
+                memcpy(ex->pHeaderBytes, msg->Data, hdrBytes);
+            } else {
+                ex->NumHeaderBytes = 0;
+            }
+            res->pExtraInfo = ex;
+        }
+    }
+
+    res->NumDataBytes = payloadLen;
+    if (payloadLen > 0) {
+        res->pDataBytes = (UNUM8 *)calloc(1, payloadLen);
+        if (!res->pDataBytes) {
+            if (res->pExtraInfo) {
+                if (res->pExtraInfo->pHeaderBytes) free(res->pExtraInfo->pHeaderBytes);
+                if (res->pExtraInfo->pFooterBytes) free(res->pExtraInfo->pFooterBytes);
+                free(res->pExtraInfo);
+            }
+            free(res->TimestampFlags.pFlagData);
+            free(res->RxFlag.pFlagData);
+            free(res);
+            return;
+        }
+        memcpy(res->pDataBytes, payloadPtr, payloadLen);
+    }
+
+    ev = (PDU_EVENT_ITEM *)calloc(1, sizeof(PDU_EVENT_ITEM));
+    if (!ev) {
+        if (res->pDataBytes) free(res->pDataBytes);
+        if (res->pExtraInfo) {
+            if (res->pExtraInfo->pHeaderBytes) free(res->pExtraInfo->pHeaderBytes);
+            if (res->pExtraInfo->pFooterBytes) free(res->pExtraInfo->pFooterBytes);
+            free(res->pExtraInfo);
+        }
+        free(res->TimestampFlags.pFlagData);
+        free(res->RxFlag.pFlagData);
+        free(res);
+        return;
+    }
+
+    ev->ItemType = PDU_IT_RESULT;
+    ev->hCop = boundCop->hCoP;
+    ev->pCoPTag = boundCop->pCoPTag;
+    ev->Timestamp = res->StartMsgTimestamp;
+    ev->pData = res;
+
+    logmsg("RX CLL=%u -> hCoP=%u URID=0x%08X AccId=%u len=%u [%02X %02X %02X %02X]",
+        c->hCLL, boundCop->hCoP, urid, matchedAccId, payloadLen,
+        payloadLen > 0 ? payloadPtr[0] : 0,
+        payloadLen > 1 ? payloadPtr[1] : 0,
+        payloadLen > 2 ? payloadPtr[2] : 0,
+        payloadLen > 3 ? payloadPtr[3] : 0);
+
+    QueueCllEvent(c, ev, cbs);
+
+    if (isEcho) return;
+
+    /* Update CoP receive counters & state machine (Table 9) */
+    boundCop->RecvCount++;
+
+    if (boundCop->NumReceiveCycles == -2) {
+        /* IS-MULTIPLE (-2): reset P2Max timer on each matching response */
+        boundCop->RxDeadlineUs = nowUs + (boundCop->Snap.P2MaxUs > 0 ? boundCop->Snap.P2MaxUs : ((pdu_u64)100000));
+    } else if (boundCop->NumReceiveCycles == -1) {
+        /* IS-CYCLIC (-1): after first response on SendRecv, move to receive-only mode (Table 9) */
+        boundCop->InRecvOnlyMode = 1;
+        if (boundCop->Snap.CyclicRespTimeoutUs > 0) {
+            boundCop->WaitingForRx = 1;
+            boundCop->RxDeadlineUs = nowUs + boundCop->Snap.CyclicRespTimeoutUs;
+        } else {
+            boundCop->WaitingForRx = 0;
+            boundCop->RxDeadlineUs = 0;
+        }
+    } else if (boundCop->RecvCount >= boundCop->NumReceiveCycles) {
+        /* Reached expected finite response count */
+        boundCop->WaitingForRx = 0;
+        if (boundCop->NumSendCycles == -1 ||
+            (boundCop->NumSendCycles > 1 && boundCop->SendCyclesDone < boundCop->NumSendCycles)) {
+            boundCop->State = PDU_COPST_WAITING;
+            PushCllStatusEvent(c, boundCop->hCoP, boundCop->pCoPTag, PDU_COPST_WAITING, cbs);
+            boundCop->NextActionUs = nowUs + ((pdu_u64)boundCop->TimeMs * ((pdu_u64)1000));
+        } else {
+            if (boundCop->CoPType == PDU_COPT_STARTCOMM && c->CllState != PDU_CLLST_COMM_STARTED) {
+                c->CllState = PDU_CLLST_COMM_STARTED;
+                c->NextTesterPresentUs = nowUs;
+                PushCllStatusEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_CLLST_COMM_STARTED, cbs);
+            }
+            RecordFinishedCoP(c, boundCop->hCoP, PDU_COPST_FINISHED);
+            PushCllStatusEvent(c, boundCop->hCoP, boundCop->pCoPTag, PDU_COPST_FINISHED, cbs);
+            FreeCoPSlot(boundCop);
+        }
+    }
+}
+
+/* =========================================================================
+ * Background Worker & RX Threads
+ * ========================================================================= */
+static unsigned __stdcall WorkerThreadProc(void *pArg)
+{
+    UNUSED(pArg);
+    logmsg("WorkerThread STARTED");
+
+    while (g.WorkerThreadRun) {
+        CB_BATCH cbs;
+        pdu_u64 nowUs;
+        int i;
+
+        if (g.hWorkerWakeEvent) {
+            WaitForSingleObject(g.hWorkerWakeEvent, 5);
+        } else {
+            Sleep(5);
+        }
+        if (!g.WorkerThreadRun) break;
+
+        cb_batch_init(&cbs);
+        EnterCriticalSection(&g.GlobalLock);
+        if (g.Constructed) {
+            nowUs = GetTimestampUs64();
+            for (i = 0; i < MAX_CONNECTIONS; i++) {
+                if (g.Connections[i].InUse && g.Connections[i].CllState != PDU_CLLST_OFFLINE) {
+                    StepCllPrimitives(&g.Connections[i], nowUs, &cbs);
+                }
+            }
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+
+        cb_batch_fire(&cbs);
+    }
+
+    logmsg("WorkerThread EXIT");
+    return 0;
+}
+
+static unsigned __stdcall RxThreadProc(void *pArg)
+{
+    PASSTHRU_MSG msgs[16];
+    UNUSED(pArg);
+    logmsg("RxThread STARTED");
+
+    while (g.RxThreadRun) {
+        unsigned long chanId;
+        unsigned long numMsgs = 16;
+        long ret;
+
+        EnterCriticalSection(&g.GlobalLock);
+        chanId = g.VpwChannelOpen ? g.VpwChannelID : (unsigned long)-1;
+        LeaveCriticalSection(&g.GlobalLock);
+
+        if (chanId == (unsigned long)-1 || !g.pfReadMsgs) {
+            Sleep(10);
+            continue;
+        }
+
+        ret = g.pfReadMsgs(chanId, msgs, &numMsgs, 25);
+        if (!g.RxThreadRun) break;
+
+        if (ret == J2534_STATUS_NOERROR && numMsgs > 0) {
+            CB_BATCH cbs;
+            unsigned long m;
+            pdu_u64 nowUs;
+            int i;
+
+            cb_batch_init(&cbs);
+            EnterCriticalSection(&g.GlobalLock);
+            nowUs = GetTimestampUs64();
+            for (m = 0; m < numMsgs; m++) {
+                for (i = 0; i < MAX_CONNECTIONS; i++) {
+                    if (g.Connections[i].InUse && g.Connections[i].CllState != PDU_CLLST_OFFLINE) {
+                        DispatchRxToCll(&g.Connections[i], &msgs[m], nowUs, &cbs);
+                    }
+                }
+            }
+            LeaveCriticalSection(&g.GlobalLock);
+
+            cb_batch_fire(&cbs);
+        } else if (ret == J2534_ERR_BUFFER_EMPTY || ret == J2534_ERR_TIMEOUT ||
+                   (ret == J2534_STATUS_NOERROR && numMsgs == 0)) {
+            Sleep(2);
+        } else if (ret == J2534_ERR_DEVICE_NOT_CONNECTED) {
+            /* Table 3 Action 8: VCI lost communication */
+            CB_BATCH cbs;
+            int i;
+            PDU_EVENT_ITEM *modEv;
+            PDU_ERROR_DATA *modErr;
+
+            logmsg("RxThread: J2534_ERR_DEVICE_NOT_CONNECTED (%ld)", ret);
+            cb_batch_init(&cbs);
+            EnterCriticalSection(&g.GlobalLock);
+            for (i = 0; i < MAX_CONNECTIONS; i++) {
+                PDU_CONN_STATE *c = &g.Connections[i];
+                if (c->InUse && c->CllState != PDU_CLLST_OFFLINE) {
+                    CancelAllCoPs(c, 1, &cbs);
+                    c->CllState = PDU_CLLST_OFFLINE;
+                    PushCllStatusEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_CLLST_OFFLINE, &cbs);
+                }
+            }
+            g.VpwOnlineCount = 0;
+            g.ModLastError = PDU_ERR_EVT_LOST_COMM_TO_VCI;
+            g.ModLastErrorTimestamp = GetTimestampUs();
+            g.ModLastErrorExtra = (UNUM32)ret;
+
+            modEv = (PDU_EVENT_ITEM *)calloc(1, sizeof(PDU_EVENT_ITEM));
+            modErr = (PDU_ERROR_DATA *)calloc(1, sizeof(PDU_ERROR_DATA));
+            if (modEv && modErr) {
+                modErr->ErrorCodeId = PDU_ERR_EVT_LOST_COMM_TO_VCI;
+                modErr->ExtraErrorInfoId = (UNUM32)ret;
+                modEv->ItemType = PDU_IT_ERROR;
+                modEv->hCop = PDU_HANDLE_UNDEF;
+                modEv->Timestamp = g.ModLastErrorTimestamp;
+                modEv->pData = modErr;
+                QueueModuleEvent(modEv, &cbs);
+            } else {
+                if (modEv) free(modEv);
+                if (modErr) free(modErr);
+            }
+            g.RxThreadRun = 0;
+            LeaveCriticalSection(&g.GlobalLock);
+            cb_batch_fire(&cbs);
+            break;
+        } else {
+            Sleep(10);
+        }
+    }
+
+    logmsg("RxThread EXIT");
+    return 0;
+}
+
+static void StartWorkerThread(void)
+{
+    if (g.hWorkerThread) return;
+    if (!g.hWorkerWakeEvent) {
+        g.hWorkerWakeEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+    }
+    g.WorkerThreadRun = 1;
+    g.hWorkerThread = (HANDLE)_beginthreadex(NULL, 0, WorkerThreadProc, NULL, 0, NULL);
+}
+
+static void StopWorkerThread(void)
+{
+    HANDLE h = g.hWorkerThread;
+    if (!h) return;
+    g.WorkerThreadRun = 0;
+    if (g.hWorkerWakeEvent) SetEvent(g.hWorkerWakeEvent);
+    LeaveCriticalSection(&g.GlobalLock);
+    WaitForSingleObject(h, 2000);
+    EnterCriticalSection(&g.GlobalLock);
+    CloseHandle(h);
+    g.hWorkerThread = NULL;
+    if (g.hWorkerWakeEvent) {
+        CloseHandle(g.hWorkerWakeEvent);
+        g.hWorkerWakeEvent = NULL;
+    }
+}
+
+static void StartRxThreadGlobal(void)
+{
+    if (g.hRxThread) return;
+    g.RxThreadRun = 1;
+    g.hRxThread = (HANDLE)_beginthreadex(NULL, 0, RxThreadProc, NULL, 0, NULL);
+}
+
+static void StopRxThreadGlobal(void)
+{
+    HANDLE h = g.hRxThread;
+    if (!h) return;
+    g.RxThreadRun = 0;
+    LeaveCriticalSection(&g.GlobalLock);
+    WaitForSingleObject(h, 2000);
+    EnterCriticalSection(&g.GlobalLock);
+    CloseHandle(h);
+    g.hRxThread = NULL;
+}
+
+/* =========================================================================
+ * J2534 Loader & Physical Channel Helpers
+ * ========================================================================= */
+/* Returns: 1 = opened OK, 0 = device unplugged (not fatal in PDUConstruct), -1 = DLL fatal, -2 = sharing violation */
+static int LoadAndProbeJ2534(void)
+{
+    char jpath[MAX_PATH];
+    char *slash;
+    unsigned long devId = 0;
+    long r = -1;
+
+    strncpy(jpath, g.MdiPath, MAX_PATH - 1);
+    jpath[MAX_PATH - 1] = '\0';
+    slash = strrchr(jpath, '\\');
+    if (slash) {
+        strcpy(slash + 1, "smj2534.dll");
+    } else {
+        strcpy(jpath, "smj2534.dll");
+    }
+
+    LOG1("Attempting LoadLibraryA on %s", jpath);
+    g.hJ2534Dll = LoadLibraryA(jpath);
+    if (!g.hJ2534Dll) {
+        /* Fallback to system PATH / registered smj2534.dll */
+        g.hJ2534Dll = LoadLibraryA("smj2534.dll");
+    }
+    if (!g.hJ2534Dll) {
+        LOG1("LoadLibraryA(smj2534.dll) FAILED err=%lu", GetLastError());
+        return -1;
+    }
+
+#define RESOLVE_J2534(name, type, field) \
     do { \
-        LOG1("Resolving %s", name); \
         g.field = (type)GetProcAddress(g.hJ2534Dll, name); \
-        LOG1("GetProcAddress(%s) returned %p", name, g.field); \
         if (!g.field) { \
-            LOG1("GetProcAddress(%s) FAILED � unloading DLL", name); \
+            LOG1("Missing J2534 export %s", name); \
             FreeLibrary(g.hJ2534Dll); \
             g.hJ2534Dll = NULL; \
-            return 0; \
+            return -1; \
         } \
     } while (0)
 
-	GP("PassThruOpen", FN_PassThruOpen, pfOpen);
-	GP("PassThruClose", FN_PassThruClose, pfClose);
-	GP("PassThruConnect", FN_PassThruConnect, pfConnect);
-	GP("PassThruDisconnect", FN_PassThruDisconnect, pfDisconnect);
-	GP("PassThruReadMsgs", FN_PassThruReadMsgs, pfReadMsgs);
-	GP("PassThruWriteMsgs", FN_PassThruWriteMsgs, pfWriteMsgs);
-	GP("PassThruStartMsgFilter", FN_PassThruStartMsgFilter, pfStartFilter);
-	GP("PassThruStopMsgFilter", FN_PassThruStopMsgFilter, pfStopFilter);
-	GP("PassThruIoctl", FN_PassThruIoctl, pfIoctl);
-	GP("PassThruGetLastError", FN_PassThruGetLastError, pfGetLastError);
+    RESOLVE_J2534("PassThruOpen",           FN_PassThruOpen,           pfOpen);
+    RESOLVE_J2534("PassThruClose",          FN_PassThruClose,          pfClose);
+    RESOLVE_J2534("PassThruConnect",        FN_PassThruConnect,        pfConnect);
+    RESOLVE_J2534("PassThruDisconnect",     FN_PassThruDisconnect,     pfDisconnect);
+    RESOLVE_J2534("PassThruReadMsgs",       FN_PassThruReadMsgs,       pfReadMsgs);
+    RESOLVE_J2534("PassThruWriteMsgs",      FN_PassThruWriteMsgs,      pfWriteMsgs);
+    RESOLVE_J2534("PassThruStartMsgFilter", FN_PassThruStartMsgFilter, pfStartFilter);
+    RESOLVE_J2534("PassThruStopMsgFilter",  FN_PassThruStopMsgFilter,  pfStopFilter);
+    RESOLVE_J2534("PassThruIoctl",          FN_PassThruIoctl,          pfIoctl);
+    RESOLVE_J2534("PassThruGetLastError",   FN_PassThruGetLastError,   pfGetLastError);
+#undef RESOLVE_J2534
 
-#undef GP
-	LOG0("All J2534 exports resolved � calling PassThruOpen");
+    __try {
+        r = g.pfOpen(NULL, &devId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG1("PassThruOpen raised SEH 0x%08lX", GetExceptionCode());
+        FreeLibrary(g.hJ2534Dll);
+        g.hJ2534Dll = NULL;
+        return -1;
+    }
 
-	unsigned long devId = 0;
-	long r = -1;
-
-	__try {
-		// Option A: NULL name (standard)
-		r = g.pfOpen(NULL, &devId);
-
-		// Option B: if driver crashes on NULL, try a name instead
-		// char name[] = "SM2 Pro";
-		// r = g.pfOpen(name, &devId);
-
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		DWORD code = GetExceptionCode();
-		LOG1("PassThruOpen raised SEH exception 0x%08lx", code);
-		FreeLibrary(g.hJ2534Dll);
-		g.hJ2534Dll = NULL;
-		return 0;
-	}
-
-	LOG1("PassThruOpen returned %ld devId=%lu", r, devId);
-
-	if (g.pfGetLastError) {
-		char desc[512] = { 0 };
-		long r2 = g.pfGetLastError(desc);
-		LOG1("PassThruGetLastError returned %ld desc=\"%s\"", r2, desc);
-	}
-
-	if (r != J2534_STATUS_NOERROR) {
-		LOG0("PassThruOpen FAILED � unloading J2534 DLL");
-		FreeLibrary(g.hJ2534Dll);
-		g.hJ2534Dll = NULL;
-		return 0;
-	}
-
-	g.J2534DeviceID = devId;
-	g.DeviceOpen = 1;
-
-	LOG0("SUCCESS � J2534 device opened");
-	return 1;
-}
-/* =========================================================================
-* Connection helpers
-* ====================================================================== */
-static int AllocConn(T_PDU_UINT32 *phConn)
-{
-	LOG0("ENTER");
-
-	for (int i = 0; i < MAX_CONNECTIONS; i++) {
-		LOG1("Checking slot %d (InUse=%d)", i, g.Connections[i].InUse);
-
-		if (!g.Connections[i].InUse) {
-			LOG1("Allocating slot %d", i);
-
-			memset(&g.Connections[i], 0, sizeof(PDU_CONN_STATE));
-			LOG0("Cleared connection state");
-
-			g.Connections[i].CllState = PDU_CLLST_OFFLINE;
-			g.Connections[i].pWorkingURID = NULL;
-			g.Connections[i].ActiveURID.NumEntries = 0;
-			g.Connections[i].ActiveURID.pEntries = NULL;
-
-			g.Connections[i].pActiveFilters = NULL;
-
-
-			/* ADD THESE FOUR LINES: */
-			g.Connections[i].PrimitiveActive = 0;
-			g.Connections[i].ResultCount = 0;
-			g.Connections[i].ExpectedResults = 1;
-
-			evq_init(&g.Connections[i].EvtQ);
-
-			LOG0("Initialized event queue");
-
-			g.Connections[i].InUse = 1;
-			g.Connections[i].J2534ChannelID = (unsigned long)-1;
-			g.Connections[i].J2534FilterID = (unsigned long)-1;
-
-			*phConn = (T_PDU_UINT32)i;
-			LOG1("Allocated connection handle %u", *phConn);
-
-			return 1;
-		}
-	}
-
-	LOG0("FAILED � no free connection slots");
-	return 0;
+    LOG1("PassThruOpen ret=%ld devId=%lu", r, devId);
+    if (r == J2534_STATUS_NOERROR) {
+        g.J2534DeviceID = devId;
+        g.DeviceOpen = 1;
+        return 1;
+    }
+    if (r == J2534_ERR_DEVICE_IN_USE) {
+        FreeLibrary(g.hJ2534Dll);
+        g.hJ2534Dll = NULL;
+        return -2;
+    }
+    /* 9.4.2.2(d): Succeed with NumEntries = 0 if no MVCI module hardware is detected */
+    return 0;
 }
 
-static PDU_CONN_STATE *GetConn(T_PDU_UINT32 hConn)
+static T_PDU_ERROR AcquireVpwPhysicalChannel(void)
 {
-	LOG1("ENTER hConn=%u", hConn);
+    unsigned long chanId = 0;
+    long ret;
 
-	// Accept undefined handles safely (Tech2Win uses this constantly)
-	if (hConn == PDU_ID_UNDEF || hConn == 0xFFFFFFFF) {
-		LOG0("INFO: hConn is UNDEF, returning NULL safely");
-		return NULL;
-	}
+    if (!g.DeviceOpen) {
+        if (!g.pfOpen) return PDU_ERR_COMM_PC_TO_VCI_FAILED;
+        ret = g.pfOpen(NULL, &g.J2534DeviceID);
+        if (ret != J2534_STATUS_NOERROR) {
+            return PDU_ERR_COMM_PC_TO_VCI_FAILED;
+        }
+        g.DeviceOpen = 1;
+    }
 
-	if (hConn >= MAX_CONNECTIONS) {
-		LOG0("ERROR: hConn out of range");
-		return NULL;
-	}
+    if (!g.VpwChannelOpen) {
+        UNUM32 baud = (g.PhysBaudrate > 0) ? g.PhysBaudrate : BUSTYPE_J1850_VPW_BAUD;
+        ret = g.pfConnect(g.J2534DeviceID, J2534_J1850VPW, 0, baud, &chanId);
+        logmsg("AcquireVpwPhysicalChannel: pfConnect(baud=%u) ret=%ld chanId=%lu", baud, ret, chanId);
+        if (ret != J2534_STATUS_NOERROR) {
+            return (ret == J2534_ERR_DEVICE_NOT_CONNECTED)
+                ? PDU_ERR_COMM_PC_TO_VCI_FAILED
+                : PDU_ERR_FCT_FAILED;
+        }
+        g.VpwChannelID = chanId;
+        g.VpwChannelOpen = 1;
+        g.VpwPassAllFilterID = (unsigned long)-1;
+        EnsureHardwarePassAllFilter();
+        StartRxThreadGlobal();
+    }
 
-	if (!g.Connections[hConn].InUse) {
-		LOG1("INFO: slot %u not in use (not fatal for some calls)", hConn);
-		return NULL;
-	}
-
-	LOG0("Returning connection pointer");
-	return &g.Connections[hConn];
+    g.VpwOnlineCount++;
+    return PDU_STATUS_NOERROR;
 }
 
-static void FreeConn(T_PDU_UINT32 hConn)
+static void ReleaseVpwPhysicalChannel(void)
 {
-	LOG1("ENTER hConn=%u", hConn);
-
-	if (hConn >= MAX_CONNECTIONS) {
-		LOG0("ERROR: hConn out of range");
-		return;
-	}
-
-	PDU_CONN_STATE *c = &g.Connections[hConn];
-
-	LOG0("Stopping RX thread");
-	StopRxThread(c);
-
-	LOG0("Destroying event queue");
-	evq_destroy(&c->EvtQ);
-
-	LOG0("Clearing connection state");
-	memset(c, 0, sizeof(PDU_CONN_STATE));
-
-	LOG0("EXIT");
+    if (g.VpwOnlineCount > 0) {
+        g.VpwOnlineCount--;
+    }
+    if (g.VpwOnlineCount == 0 && g.VpwChannelOpen) {
+        StopRxThreadGlobal();
+        if (g.VpwPassAllFilterID != (unsigned long)-1 && g.pfStopFilter) {
+            g.pfStopFilter(g.VpwChannelID, g.VpwPassAllFilterID);
+            g.VpwPassAllFilterID = (unsigned long)-1;
+        }
+        if (g.pfDisconnect) {
+            g.pfDisconnect(g.VpwChannelID);
+        }
+        g.VpwChannelID = (unsigned long)-1;
+        g.VpwChannelOpen = 0;
+        logmsg("ReleaseVpwPhysicalChannel: J2534 VPW channel closed");
+    }
 }
 
 /* =========================================================================
-* Registry helpers
-* ====================================================================== */
-#define REG_DPDUA_ROOT   "SOFTWARE\\D-PDU API"
-#define REG_VENDOR       "Bosch"
-#define REG_MODULE       "MODULE_TYPE_ID_MDI_2"
+ * Connection Slot & Lock Management Helpers (1-based hCLL = 1..MAX_CONNECTIONS)
+ * ========================================================================= */
+static PDU_CONN_STATE *GetConn(UNUM32 hCLL)
+{
+    if (hCLL == 0 || hCLL == PDU_ID_UNDEF || hCLL == PDU_HANDLE_UNDEF) {
+        return NULL;
+    }
+    if (hCLL > MAX_CONNECTIONS) {
+        return NULL;
+    }
+    if (!g.Connections[hCLL - 1].InUse) {
+        return NULL;
+    }
+    return &g.Connections[hCLL - 1];
+}
+
+static void AutoUnlockResourceForCll(PDU_CONN_STATE *c, CB_BATCH *cbs)
+{
+    int changed = 0;
+    int i;
+    if (!c || c->LockMaskHeld == 0) return;
+
+    if ((c->LockMaskHeld & PDU_LOCK_COMP_PARAM) && g.LockedParamCLL == c->hCLL) {
+        g.LockedParamCLL = 0;
+        changed = 1;
+    }
+    if ((c->LockMaskHeld & PDU_LOCK_TX_QUEUE) && g.LockedTxCLL == c->hCLL) {
+        g.LockedTxCLL = 0;
+        changed = 1;
+    }
+    c->LockMaskHeld = 0;
+
+    if (changed) {
+        for (i = 0; i < MAX_CONNECTIONS; i++) {
+            PDU_CONN_STATE *other = &g.Connections[i];
+            if (other->InUse && other->hCLL != c->hCLL && other->ResourceId == c->ResourceId) {
+                PushCllInfoEvent(other, PDU_INFO_RSC_LOCK_CHG, 0, cbs);
+            }
+        }
+        if (g.hWorkerWakeEvent) SetEvent(g.hWorkerWakeEvent);
+    }
+}
+
+static void DestroyCllSlot(PDU_CONN_STATE *c, CB_BATCH *cbs)
+{
+    if (!c || !c->InUse) return;
+
+    /* 9.4.10.2(c): Cancel all CoPs without generating PDU_COPST_CANCELLED */
+    CancelAllCoPs(c, 0, NULL);
+
+    /* 9.4.10.2(e/f): Disconnect & auto-unlock shared resource */
+    AutoUnlockResourceForCll(c, cbs);
+    if (c->CllState != PDU_CLLST_OFFLINE) {
+        c->CllState = PDU_CLLST_OFFLINE;
+        ReleaseVpwPhysicalChannel();
+    }
+
+    /* 9.4.10.2(b): Deep-free all unread items in EvtQ */
+    evq_destroy(&c->EvtQ);
+
+    CpBuffer_Free(&c->WorkingCP);
+    CpBuffer_Free(&c->ActiveCP);
+
+    if (c->pWorkingURID) {
+        FreeURIDTableItem(c->pWorkingURID);
+        c->pWorkingURID = NULL;
+    }
+    FreeVPWURIDTable(&c->ActiveURID);
+
+    if (c->pActiveFilters) {
+        if (c->pActiveFilters->pFilterData) free(c->pActiveFilters->pFilterData);
+        free(c->pActiveFilters);
+        c->pActiveFilters = NULL;
+    }
+
+    memset(c, 0, sizeof(PDU_CONN_STATE));
+}
+
+/* =========================================================================
+ * Registry Helpers & DllMain
+ * ========================================================================= */
+#define REG_DPDUA_ROOT "SOFTWARE\\D-PDU API"
+#define REG_VENDOR     "Bosch"
+#define REG_MODULE     "MODULE_TYPE_ID_MDI_2"
 
 static void WriteRegString(HKEY hKey, const char *name, const char *value)
 {
-	LOG1("Writing registry value %s = %s", name, value);
-	RegSetValueExA(hKey, name, 0, REG_SZ, (const BYTE*)value, (DWORD)(strlen(value) + 1));
+    LOG1("Writing registry value %s = %s", name, value);
+    RegSetValueExA(hKey, name, 0, REG_SZ, (const BYTE *)value, (DWORD)(strlen(value) + 1));
 }
 
 static int RegisterDll(void)
 {
-	LOG0("ENTER");
+    char keyPath[256];
+    char mdiPath[MAX_PATH];
+    char *slash;
+    HKEY hKey;
+    LONG res;
 
-	char keyPath[256];
-	snprintf(keyPath, sizeof(keyPath), "%s\\%s\\%s", REG_DPDUA_ROOT, REG_VENDOR, REG_MODULE);
-	LOG1("Registry path = %s", keyPath);
+    pdu_snprintf(keyPath, sizeof(keyPath), "%s\\%s\\%s", REG_DPDUA_ROOT, REG_VENDOR, REG_MODULE);
+    res = RegCreateKeyExA(HKEY_LOCAL_MACHINE, keyPath, 0, NULL,
+        REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
+    if (res != ERROR_SUCCESS) {
+        res = RegCreateKeyExA(HKEY_CURRENT_USER, keyPath, 0, NULL,
+            REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
+        if (res != ERROR_SUCCESS) return 0;
+    }
 
-	HKEY hKey;
-	LONG res = RegCreateKeyExA(HKEY_LOCAL_MACHINE, keyPath, 0, NULL,
-		REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
+    strncpy(mdiPath, g.DllPath, MAX_PATH - 1);
+    mdiPath[MAX_PATH - 1] = '\0';
+    slash = strrchr(mdiPath, '\\');
+    if (slash) strcpy(slash + 1, "MDI2.mdi");
 
-	if (res != ERROR_SUCCESS) {
-		LOG1("HKLM create failed (%ld), trying HKCU", res);
-
-		res = RegCreateKeyExA(HKEY_CURRENT_USER, keyPath, 0, NULL,
-			REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
-
-		if (res != ERROR_SUCCESS) {
-			LOG1("HKCU create failed (%ld)", res);
-			return 0;
-		}
-	}
-
-	char mdiPath[MAX_PATH];
-	strncpy(mdiPath, g.DllPath, MAX_PATH - 1);
-	mdiPath[MAX_PATH - 1] = '\0';
-
-	char *slash = strrchr(mdiPath, '\\');
-	if (slash) {
-		LOG0("Replacing DLL filename with MDI2.mdi");
-		strcpy(slash + 1, "MDI2.mdi");
-	}
-
-	WriteRegString(hKey, "VCI_MODULE_DESCRIPTION_FILE", mdiPath);
-	WriteRegString(hKey, "MVCI_LIBRARY_FILE", g.DllPath);
-	WriteRegString(hKey, "SUPPLIER_NAME", "Bosch");
-	WriteRegString(hKey, "SHORT_NAME", "D_PDU_API_Bosch_MDI_2");
-
-	RegCloseKey(hKey);
-
-	LOG0("SUCCESS");
-	return 1;
+    WriteRegString(hKey, "VCI_MODULE_DESCRIPTION_FILE", mdiPath);
+    WriteRegString(hKey, "MVCI_LIBRARY_FILE", g.DllPath);
+    WriteRegString(hKey, "SUPPLIER_NAME", "Bosch");
+    WriteRegString(hKey, "SHORT_NAME", "D_PDU_API_Bosch_MDI_2");
+    RegCloseKey(hKey);
+    return 1;
 }
 
-static int UnregisterDll(void)   // <�� ADD THIS HERE
+static int UnregisterDll(void)
 {
-	LOG0("ENTER");
-
-	char keyPath[256];
-	snprintf(keyPath, sizeof(keyPath), "%s\\%s\\%s",
-		REG_DPDUA_ROOT, REG_VENDOR, REG_MODULE);
-
-	LOG1("Deleting registry key %s", keyPath);
-
-	RegDeleteKeyA(HKEY_LOCAL_MACHINE, keyPath);
-	RegDeleteKeyA(HKEY_CURRENT_USER, keyPath);
-
-	LOG0("SUCCESS");
-	return 1;
+    char keyPath[256];
+    pdu_snprintf(keyPath, sizeof(keyPath), "%s\\%s\\%s", REG_DPDUA_ROOT, REG_VENDOR, REG_MODULE);
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, keyPath);
+    RegDeleteKeyA(HKEY_CURRENT_USER, keyPath);
+    return 1;
 }
 
-
-/* =========================================================================
-* DllMain
-* ====================================================================== */
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved)
 {
-	LOG1("DllMain ENTER reason=%lu", reason);
+    UNUSED(reserved);
+    switch (reason) {
+    case DLL_PROCESS_ATTACH:
+        if (!g_LogLockInit) {
+            InitializeCriticalSection(&g_LogLock);
+            g_LogLockInit = 1;
+        }
+        if (!g.GlobalLockInit) {
+            InitializeCriticalSection(&g.GlobalLock);
+            g.GlobalLockInit = 1;
+        }
+        Timestamp_Init();
+        GetModuleFileNameA((HMODULE)hInst, g.DllPath, MAX_PATH);
+        LOG1("DllMain PROCESS_ATTACH path=%s", g.DllPath);
+        break;
 
-	switch (reason) {
-
-	case DLL_PROCESS_ATTACH:
-		LOG0("PROCESS_ATTACH");
-		InitializeCriticalSection(&g.GlobalLock);
-		GetModuleFileNameA((HMODULE)hInst, g.DllPath, MAX_PATH);
-		LOG1("DLL path = %s", g.DllPath);
-		break;
-
-	case DLL_PROCESS_DETACH:
-		LOG0("PROCESS_DETACH");
-		DeleteCriticalSection(&g.GlobalLock);
-		break;
-	}
-
-	LOG0("DllMain EXIT");
-	return TRUE;
+    case DLL_PROCESS_DETACH:
+        LOG0("DllMain PROCESS_DETACH");
+        if (g.GlobalLockInit) {
+            DeleteCriticalSection(&g.GlobalLock);
+            g.GlobalLockInit = 0;
+        }
+        if (g_LogLockInit) {
+            DeleteCriticalSection(&g_LogLock);
+            g_LogLockInit = 0;
+        }
+        break;
+    }
+    return TRUE;
 }
 
-/* =========================================================================
-* Registration entry points � call once from an installer / elevated cmd:
-*   rundll32 pdu_mdi2.dll,DllRegisterServer
-*   rundll32 pdu_mdi2.dll,DllUnregisterServer
-* ====================================================================== */
 HRESULT __stdcall DllRegisterServer(void)
 {
-	return RegisterDll() ? S_OK : E_FAIL;
+    return RegisterDll() ? S_OK : E_FAIL;
 }
 
 HRESULT __stdcall DllUnregisterServer(void)
 {
-	return UnregisterDll() ? S_OK : E_FAIL;
+    return UnregisterDll() ? S_OK : E_FAIL;
 }
 
 /* =========================================================================
-* Ready notification thread � fires callback 500ms after construct
-* ====================================================================== */
-static unsigned __stdcall ReadyThreadProc(void *arg)
+ * 9.4.2 PDUConstruct & 9.4.3 PDUDestruct
+ * ========================================================================= */
+PDU_API T_PDU_ERROR PDU_CALL PDUConstruct(CHAR8 *OptionStr, void *pAPITag)
 {
-	UNUSED(arg);
-	logmsg("ReadyThread: disabled, exiting");
-	return 0;
-}
-/* =========================================================================
-* PDUConstruct � initialize, load MDI, load smj2534.dll
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUConstruct(const char *OptionStr, void *pAPITag)
-{
-	LOG1("PDUConstruct: ENTER OptionStr=%s pAPITag=%p",
-		OptionStr ? OptionStr : "(null)", pAPITag);
+    char *slash;
+    FILE *f;
+    int probe;
 
-	EnterCriticalSection(&g.GlobalLock);
-	LOG0("PDUConstruct: Entered GlobalLock");
-
-	if (g.Constructed) {
-		LOG0("PDUConstruct: Already constructed � returning OK");
-		LeaveCriticalSection(&g.GlobalLock);
-		return PDU_STATUS_NOERROR;
-	}
-
-	LOG0("PDUConstruct: Initializing global state");
-	memset(&g.Connections, 0, sizeof(g.Connections));
-
-	for (int i = 0; i < MAX_CONNECTIONS; i++) {
-		g.Connections[i].pWorkingURID = NULL;
-	}
-
-	g.EventCallback = NULL;
-	g.pCallbackUserData = NULL;
-	g.DeviceOpen = 0;
-	g.hJ2534Dll = NULL;
-
-
-	LOG1("PDUConstruct: g.DllPath = %s", g.DllPath);
-
-	LOG0("PDUConstruct: Copying DLL path into g.MdiPath");
-	strncpy_s(g.MdiPath, MAX_PATH, g.DllPath, _TRUNCATE);
-	LOG1("PDUConstruct: After strncpy_s, g.MdiPath = %s", g.MdiPath);
-
-	char *slash = strrchr(g.MdiPath, '\\');
-	LOG1("PDUConstruct: Slash pointer = %p", slash);
-
-	if (slash) {
-		LOG0("PDUConstruct: Replacing filename with MDI2.mdi");
-		strcpy_s(slash + 1,
-			MAX_PATH - (slash - g.MdiPath) - 1,
-			"MDI2.mdi");
-	}
-	else {
-		LOG0("PDUConstruct: No slash found � using default MDI2.mdi");
-		strcpy_s(g.MdiPath, MAX_PATH, "MDI2.mdi");
-	}
-
-	LOG1("PDUConstruct: Final MDI path = %s", g.MdiPath);
-
-	LOG0("PDUConstruct: Checking if MDF/MDI file exists");
-	FILE *f = fopen(g.MdiPath, "r");
-	if (!f) {
-		LOG1("PDUConstruct: ERROR � MDF/MDI not found at %s", g.MdiPath);
-		LeaveCriticalSection(&g.GlobalLock);
-		return PDU_ERR_FCT_FAILED;
-	}
-	fclose(f);
-	LOG0("PDUConstruct: MDF/MDI found and accessible");
-
-	LOG0("PDUConstruct: Calling LoadJ2534()");
-	if (!LoadJ2534()) {
-		LOG0("PDUConstruct: LoadJ2534 FAILED");
-		LeaveCriticalSection(&g.GlobalLock);
-		return PDU_ERR_FCT_FAILED;
-	}
-
-	LOG0("PDUConstruct: Building DPDU context");
-
-	// --- MODULE ---
-	gPdu.constructed = 1;
-	gPdu.numModules = 1;
-	gPdu.modules[0].hMod = 1;
-	gPdu.modules[0].ModuleTypeId = 28;  // from <MODULETYPE><ID>28</ID>
-	gPdu.modules[0].ModuleStatus = PDU_MODST_AVAIL;
-	gPdu.modules[0].pVendorModuleName =
-		strdup("22124708");  // from INI vendor_module_name
-	gPdu.modules[0].pVendorAdditionalInfo =
-		strdup("IFType='USB' IPAddress='192.168.171.2'"); // from INI vendor_add_info
-
-	LOG0("PDUConstruct: Module initialized: hMod=1 TypeId=28 Status=AVAIL");
-
-	// --- DEVICE ---
-	gPdu.numDevices = 1;
-	gPdu.devices[0].hDev = 1;
-	gPdu.devices[0].hMod = 1;
-	gPdu.devices[0].DeviceStatus = PDU_DEVST_AVAIL;
-
-	LOG0("PDUConstruct: Device initialized: hDev=1 hMod=1 Status=AVAIL");
-
-	// --- RESOURCES ---
-	gPdu.numResources = NUM_RESOURCES;
-	memcpy(gPdu.resources, g_Resources, sizeof(g_Resources));
-	LOG1("PDUConstruct: Resource table copied (%d resources)", NUM_RESOURCES);
-
-	// Mark constructed
-	g.Constructed = 1;
-
-	/* Initialize static empty event item once */
-	g_EmptyEvent.ItemType = 0;
-	g_EmptyEvent.hCoPrimitive = PDU_HANDLE_UNDEF;
-	g_EmptyEvent.Timestamp = 0;
-	g_EmptyEvent.pData = NULL;
-	gPdu.constructed = 1;
-
-	// Initialize module-level event queue
-	if (!g_ModuleEvtQInit) {
-		evq_init(&g_ModuleEvtQ);
-		g_ModuleEvtQInit = 1;
-		LOG0("PDUConstruct: Module event queue initialized");
-	}
-
-	// Create GM_MDI_Ident sentinel mutex so Tech2Win proceeds to PDUModuleConnect
-	g.hIdentMutex = CreateMutexA(NULL, FALSE, "Global\\MDI-2.3.103.117");
-	LOG1("PDUConstruct: Created MDI ident mutex handle=%p", g.hIdentMutex);
-
-	// --- DPDU CONTEXT SUMMARY LOGGING (this is where your big dump belongs) ---
-	logmsg("PDUConstruct: DPDU context summary:");
-	logmsg("  constructed=%d", gPdu.constructed);
-	logmsg("  numModules=%d", gPdu.numModules);
-	logmsg("  numDevices=%d", gPdu.numDevices);
-	logmsg("  numResources=%d", gPdu.numResources);
-
-	for (int i = 0; i < gPdu.numModules; i++) {
-		logmsg("  module[%d]: hMod=%u TypeId=%u Status=%u Name=%s Info=%s",
-			i,
-			gPdu.modules[i].hMod,
-			gPdu.modules[i].ModuleTypeId,
-			gPdu.modules[i].ModuleStatus,
-			gPdu.modules[i].pVendorModuleName ?
-			gPdu.modules[i].pVendorModuleName : "(null)",
-			gPdu.modules[i].pVendorAdditionalInfo ?
-			gPdu.modules[i].pVendorAdditionalInfo : "(null)");
-	}
-
-	for (int i = 0; i < gPdu.numResources; i++) {
-		logmsg("  resource[%d]: id=%u proto=%u bustype=%u name=%s",
-			i,
-			gPdu.resources[i].ResourceId,
-			gPdu.resources[i].ProtocolId,
-			gPdu.resources[i].BusTypeId,
-			gPdu.resources[i].ShortName ?
-			gPdu.resources[i].ShortName : "(null)");
-	}
-
-	LeaveCriticalSection(&g.GlobalLock);
-	LOG0("PDUConstruct: EXIT OK");
-	return PDU_STATUS_NOERROR;
-}
-/* =========================================================================
-* PDUDestruct
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUDestruct(void)
-{
-    LOG0("ENTER");
+    LOG1("PDUConstruct: ENTER OptionStr=%s pAPITag=%p",
+        OptionStr ? OptionStr : "(null)", pAPITag);
 
     EnterCriticalSection(&g.GlobalLock);
-    LOG0("Entered GlobalLock");
 
-    for (int i = 0; i < MAX_CONNECTIONS; i++) {
-        LOG1("Checking connection slot %d (InUse=%d)", i, g.Connections[i].InUse);
+    /* 9.4.2.5 Table 10: Return SHARING_VIOLATION if already constructed without PDUDestruct */
+    if (g.Constructed) {
+        LOG0("PDUConstruct: Already constructed -> PDU_ERR_SHARING_VIOLATION");
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_SHARING_VIOLATION;
+    }
 
+    Timestamp_Init();
+    g.pAPITag = pAPITag;
+    if (OptionStr) {
+        strncpy(g.OptionStr, OptionStr, sizeof(g.OptionStr) - 1);
+        g.OptionStr[sizeof(g.OptionStr) - 1] = '\0';
+    } else {
+        g.OptionStr[0] = '\0';
+    }
+
+    strncpy(g.MdiPath, g.DllPath, MAX_PATH - 1);
+    g.MdiPath[MAX_PATH - 1] = '\0';
+    slash = strrchr(g.MdiPath, '\\');
+    if (slash) {
+        strcpy(slash + 1, "MDI2.mdi");
+    } else {
+        strcpy(g.MdiPath, "MDI2.mdi");
+    }
+
+    f = fopen(g.MdiPath, "r");
+    if (!f) {
+        LOG1("PDUConstruct: WARNING MDI2.mdi not found at %s (continuing with built-in MDF)", g.MdiPath);
+    } else {
+        fclose(f);
+    }
+
+    g.PhysBaudrate = BUSTYPE_J1850_VPW_BAUD;
+    g.PhysIFRCtrl = 0;
+    g.PhysLoopback = 0;
+    g.PhysTransmitInd = 0;
+    g.PhysStartMsgInd = 0;
+    g.PhysTermination = 0;
+    g.NextCoPHandle = 1;
+    g.VpwChannelID = (unsigned long)-1;
+    g.VpwPassAllFilterID = (unsigned long)-1;
+
+    evq_init(&g.SystemEvtQ);
+    evq_init(&g.ModuleEvtQ);
+
+    probe = LoadAndProbeJ2534();
+    if (probe == -2) {
+        evq_destroy(&g.ModuleEvtQ);
+        evq_destroy(&g.SystemEvtQ);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_SHARING_VIOLATION;
+    }
+    if (probe == -1) {
+        evq_destroy(&g.ModuleEvtQ);
+        evq_destroy(&g.SystemEvtQ);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
+
+    if (probe == 1) {
+        g.NumModules = 1;
+        g.ModuleHandle = 1;
+        g.ModuleStatus = PDU_MODST_AVAIL;
+    } else {
+        /* 9.4.2.2(d): Succeed even if 0 MVCI modules detected */
+        g.NumModules = 0;
+        g.ModuleHandle = 1;
+        g.ModuleStatus = PDU_MODST_NOT_AVAIL;
+    }
+
+    /* GM MDI 2 sentinel mutex required by Tech2Win / GDS2 */
+    g.hIdentMutex = CreateMutexA(NULL, FALSE, "Global\\MDI-2.3.103.117");
+    if (!g.hIdentMutex) {
+        g.hIdentMutex = CreateMutexA(NULL, FALSE, "MDI-2.3.103.117");
+    }
+
+    g.Constructed = 1;
+    StartWorkerThread();
+
+    LOG1("PDUConstruct: EXIT OK numModules=%d hMod=%u status=0x%04X",
+        g.NumModules, g.ModuleHandle, g.ModuleStatus);
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUDestruct(void)
+{
+    int i;
+    char savedDllPath[MAX_PATH];
+
+    LOG0("PDUDestruct: ENTER");
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+
+    g.SystemCallback = NULL;
+    g.ModuleCallback = NULL;
+
+    StopWorkerThread();
+    StopRxThreadGlobal();
+
+    for (i = 0; i < MAX_CONNECTIONS; i++) {
         if (g.Connections[i].InUse) {
-            PDU_CONN_STATE *c = &g.Connections[i];
-
-            LOG1("Stopping RX thread for slot %d", i);
-            StopRxThread(c);
-
-            if (c->J2534FilterID != (unsigned long)-1 && g.pfStopFilter) {
-                LOG1("Stopping J2534 filter %lu", c->J2534FilterID);
-                g.pfStopFilter(c->J2534ChannelID, c->J2534FilterID);
-            }
-
-            if (c->J2534ChannelID != (unsigned long)-1 && g.pfDisconnect) {
-                LOG1("Disconnecting J2534 channel %lu", c->J2534ChannelID);
-                g.pfDisconnect(c->J2534ChannelID);
-            }
-
-            LOG0("Destroying event queue");
-            evq_destroy(&c->EvtQ);
-
-            // ADD � URID cleanup before slot is wiped:
-            if (c->pWorkingURID) {
-                FreeWorkingURID(c->pWorkingURID);
-                c->pWorkingURID = NULL;
-            }
+            DestroyCllSlot(&g.Connections[i], NULL);
         }
+    }
+
+    if (g.VpwChannelOpen) {
+        if (g.VpwPassAllFilterID != (unsigned long)-1 && g.pfStopFilter) {
+            g.pfStopFilter(g.VpwChannelID, g.VpwPassAllFilterID);
+        }
+        if (g.pfDisconnect) g.pfDisconnect(g.VpwChannelID);
+        g.VpwChannelOpen = 0;
+        g.VpwChannelID = (unsigned long)-1;
     }
 
     if (g.DeviceOpen && g.pfClose) {
-        LOG1("Closing J2534 device %lu", g.J2534DeviceID);
         g.pfClose(g.J2534DeviceID);
+        g.DeviceOpen = 0;
     }
 
     if (g.hJ2534Dll) {
-        LOG0("Freeing J2534 DLL");
         FreeLibrary(g.hJ2534Dll);
+        g.hJ2534Dll = NULL;
     }
 
-    char savedDllPath[MAX_PATH];
+    if (g.hIdentMutex) {
+        CloseHandle(g.hIdentMutex);
+        g.hIdentMutex = NULL;
+    }
+
+    evq_destroy(&g.ModuleEvtQ);
+    evq_destroy(&g.SystemEvtQ);
+
     strncpy(savedDllPath, g.DllPath, MAX_PATH - 1);
+    savedDllPath[MAX_PATH - 1] = '\0';
 
-    LOG0("Clearing global state");
-    LeaveCriticalSection(&g.GlobalLock);
-    memset(&g, 0, sizeof(g));
-
+    g.Constructed = 0;
+    g.pAPITag = NULL;
+    g.NumModules = 0;
+    g.ModuleStatus = PDU_MODST_NOT_AVAIL;
+    g.LockedParamCLL = 0;
+    g.LockedTxCLL = 0;
     strncpy(g.DllPath, savedDllPath, MAX_PATH - 1);
-    LOG1("Restored DLL path = %s", g.DllPath);
+    g.DllPath[MAX_PATH - 1] = '\0';
 
-    InitializeCriticalSection(&g.GlobalLock);
-    LOG0("Reinitialized GlobalLock");
-
-    // ADD � re-init per-connection locks after memset wipes them:
-    for (int i = 0; i < MAX_CONNECTIONS; i++) {
-        g.Connections[i].pWorkingURID = NULL;
-    }
-    LOG0("Reinitialized connection URID locks");
-
-    LOG0("EXIT OK");
+    LeaveCriticalSection(&g.GlobalLock);
+    LOG0("PDUDestruct: EXIT OK");
     return PDU_STATUS_NOERROR;
 }
 
 /* =========================================================================
-* PDUGetVersion
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetVersion(
-	T_PDU_UINT32 hMod,
-	PDU_VERSION_DATA *pVer)
+ * 9.4.24 PDUGetModuleIds, 9.4.29 PDUModuleConnect, 9.4.30 PDUModuleDisconnect
+ * ========================================================================= */
+PDU_API T_PDU_ERROR PDU_CALL PDUGetModuleIds(PDU_MODULE_ITEM **pModuleIdList)
 {
-	LOG1("ENTER hMod=%u pVer=%p", hMod, pVer);
+    PDU_MODULE_ITEM *item;
 
-	if (!g.Constructed) {
-		LOG0("ERROR � API not constructed");
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	}
+    LOG1("PDUGetModuleIds: ENTER pModuleIdList=%p", pModuleIdList);
+    EnterCriticalSection(&g.GlobalLock);
 
-	if (!pVer) {
-		LOG0("ERROR � pVer is NULL");
-		return PDU_ERR_INVALID_PARAMETERS;
-	}
-
-	LOG0("Clearing version struct");
-	memset(pVer, 0, sizeof(PDU_VERSION_DATA));
-
-	LOG0("Filling standard version fields");
-	pVer->MVCI_Part1StandardVersion = 33620224;
-	pVer->MVCI_Part2StandardVersion = 33685504;
-
-	LOG0("Filling hardware info");
-	pVer->HwSerialNumber = 22124708;
-	strncpy(pVer->HwName, "MDI2", sizeof(pVer->HwName) - 1);
-	pVer->HwVersion = 0x00020000;
-	pVer->HwDate = 637603840;
-	pVer->HwInterface = 1;
-
-	LOG0("Filling firmware info");
-	strncpy(pVer->FwName, "MDI2", sizeof(pVer->FwName) - 1);
-	pVer->FwVersion = 134440821;
-	pVer->FwDate = 788925952;
-
-	LOG0("Filling vendor info");
-	strncpy(pVer->VendorName, "Bosch", sizeof(pVer->VendorName) - 1);
-
-	LOG0("Filling API software info");
-	strncpy(pVer->PDUApiSwName, "MDI PDU-API", sizeof(pVer->PDUApiSwName) - 1);
-	pVer->PDUApiSwVersion = 134440821;
-	pVer->PDUApiSwDate = 788925952;
-
-	LOG0("EXIT OK");
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUGetModuleIds � module type 28
-* ====================================================================== */
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetModuleIds(PDU_MODULE_ITEM **pModuleIdList)
-{
-	logmsg("PDUGetModuleIds: ENTER");
-	logmsg("PDUGetModuleIds: ENTER; gPdu.constructed=%d", gPdu.constructed);
-
-	if (!pModuleIdList) return PDU_ERR_INVALID_PARAMETERS;
-
-	// ONE PDU_MODULE_ITEM (the container)
-	PDU_MODULE_ITEM *item = (PDU_MODULE_ITEM*)calloc(1, sizeof(PDU_MODULE_ITEM));
-	if (!item) return PDU_ERR_FAILED;
-
-	// SEPARATE array of PDU_MODULE_DATA (the actual entries)
-	int n = 1; // start with 1, not 8
-	PDU_MODULE_DATA *mods = (PDU_MODULE_DATA*)calloc(n, sizeof(PDU_MODULE_DATA));
-	if (!mods) { free(item); return PDU_ERR_FAILED; }
-
-	// Fill the container
-	item->ItemType = PDU_IT_MODULE_ID;
-	item->NumEntries = n;
-	item->pModuleData = mods;
-
-	// Fill the single module entry
-	mods[0].ModuleTypeId = 28;
-	mods[0].hMod = 1;
-	mods[0].ModuleStatus = PDU_MODST_AVAIL; //0x8040
-	mods[0].pVendorModuleName = "22124708";        // CHAR8*, plain ASCII
-	mods[0].pVendorAdditionalInfo = "IFType='USB' IPAddress='192.168.171.2'"; // CHAR8*, plain ASCII
-
-	logmsg("PDUGetModuleIds: mod[0] hMod=0x%08X TypeId=%u Status=%u",
-		mods[0].hMod, mods[0].ModuleTypeId, mods[0].ModuleStatus);
-
-	*pModuleIdList = item;
-	logmsg("PDUGetModuleIds: EXIT OK");
-
-	// Fire module status change event so Tech2Win knows module is ready
-	return PDU_STATUS_NOERROR;
-}
-/* =========================================================================
-* PDUGetResourceIds � Bosch-style, 2 parameters
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetResourceIds(
-	T_PDU_UINT32  hMod,
-	void         *pRscData,
-	PDU_RSC_ID_ITEM **ppList)
-{
-	UNUSED(pRscData);
-
-	logmsg("PDUGetResourceIds: ENTER hMod=%u ppList=%p", hMod, ppList);
-
-	if (!g.Constructed)
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-
-	if (!ppList)
-		return PDU_ERR_INVALID_PARAMETERS;
-
-	T_PDU_UINT32 targetMod = (hMod == PDU_HANDLE_UNDEF) ? 1 : hMod;
-
-	/* Allocate D-PDU spec-compliant container structure (type PDU_IT_RSC_ID) */
-	PDU_RSC_ID_ITEM *item = (PDU_RSC_ID_ITEM*)calloc(1, sizeof(PDU_RSC_ID_ITEM));
-	if (!item) {
-		logmsg("PDUGetResourceIds: calloc item FAILED");
-		return PDU_ERR_FCT_FAILED;
-	}
-
-	/* Allocate 1 module entry of type PDU_RSC_ID_ITEM_DATA */
-	PDU_RSC_ID_ITEM_DATA *entries = (PDU_RSC_ID_ITEM_DATA*)calloc(1, sizeof(PDU_RSC_ID_ITEM_DATA));
-	if (!entries) {
-		logmsg("PDUGetResourceIds: calloc entries FAILED");
-		free(item);
-		return PDU_ERR_FCT_FAILED;
-	}
-
-	/* Allocate ResourceId array */
-	T_PDU_UINT32 *resourceIds = (T_PDU_UINT32*)calloc(NUM_RESOURCES, sizeof(T_PDU_UINT32));
-	if (!resourceIds) {
-		logmsg("PDUGetResourceIds: calloc resourceIds FAILED");
-		free(entries);
-		free(item);
-		return PDU_ERR_FCT_FAILED;
-	}
-
-	item->ItemType = PDU_IT_RSC_ID;
-	item->NumEntries = 1; // 1 module entry
-	item->pResourceIdData = entries;
-
-	entries[0].hMod = targetMod;
-	entries[0].NumIds = NUM_RESOURCES;
-	entries[0].pResourceIdArray = resourceIds;
-
-	for (int i = 0; i < NUM_RESOURCES; i++) {
-		resourceIds[i] = g_Resources[i].ResourceId;
-	}
-
-	*ppList = item;
-	logmsg("PDUGetResourceIds: EXIT NumEntries=%u hMod=%u first=%u", item->NumEntries, entries[0].hMod, resourceIds[0]);
-	return PDU_STATUS_NOERROR;
-}
-
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUOpenResource(T_PDU_UINT32  hMod,
-	T_PDU_UINT32  hRes,
-	T_PDU_UINT32 *pHConn)
-{
-	logmsg("PDUOpenResource: CALLED");
-	T_PDU_UINT32   conn;
-	int            valid;
-	int            i;
-	PDU_CONN_STATE *c;
-
-	UNUSED(hMod);
-	if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	if (!pHConn)        return PDU_ERR_INVALID_PARAMETERS;
-
-	/* Accept any resource that exists in g_Resources */
-	valid = 0;
-	for (i = 0; i < NUM_RESOURCES; i++) {
-		if (g_Resources[i].ResourceId == hRes) {
-			valid = 1;
-			break;
-		}
-	}
-	if (!valid) return PDU_ERR_INVALID_HANDLE;
-
-	if (!AllocConn(&conn)) {
-		logmsg("PDUOpenResource: AllocConn FAILED");
-		return PDU_ERR_FCT_FAILED;
-	}
-
-	c = &g.Connections[conn];
-	c->ResourceId = hRes;
-	c->ModHandle = hMod;
-	c->ChannelOpen = 0;   /* not connected yet */
-
-	*pHConn = conn;
-	logmsg("PDUOpenResource: EXIT conn=%u", conn);
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUModuleConnect � PassThruOpen to SM2
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUModuleConnect(T_PDU_UINT32 hMod)
-{
-	LOG1("PDUModuleConnect: CALLED hMod=%u", hMod);
-	if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	if (hMod != 1) return PDU_ERR_INVALID_HANDLE;
-	g.DeviceOpen = 1;
-	gPdu.modules[0].ModuleStatus = PDU_MODST_READY;
-	LOG0("PDUModuleConnect: SUCCESS");
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUModuleDisconnect
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUModuleDisconnect(T_PDU_UINT32 hMod)
-{
-	logmsg("PDUModuleDisconnect: CALLED");
-	UNUSED(hMod);
-	if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	g.DeviceOpen = 0;
-	// DO NOT call g.pfClose here � device stays open until PDUDestruct
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUGetObjectId � global Bosch-style catalog
-* ========================================================================= */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetObjectId(
-	T_PDU_UINT32  type,
-	const char   *pShortName,
-	T_PDU_UINT32 *pId)
-{
-	logmsg("PDUGetObjectId: ENTER type=%u name=%s", type, pShortName ? pShortName : "(null)");
-
-	if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	if (!pShortName || !pId) return PDU_ERR_INVALID_PARAMETERS;
-
-	*pId = PDU_ID_UNDEF;
-
-	switch (type) {
-
-		/* =====================================================================
-		* BUSTYPE (PDU_OBJT_BUSTYPE)
-		* =================================================================== */
-	case PDU_OBJT_BUSTYPE:
-	{
-		static const struct { const char *name; T_PDU_UINT32 id; } bt[] = {
-			{ "SAE_J1850_VPW",          BUSTYPE_J1850_VPW },   /* real */
-			{ "ISO_11898_2_DWCAN",      0x1001 },              /* stubs */
-			{ "ISO_11898_3_DWFTCAN",    0x1002 },
-			{ "ISO_9141_2_UART",        0x1003 },
-			{ "ISO_14230_1_UART",       0x1004 },
-			{ "SAE_J1939_11_DWCAN",     0x1005 },
-			{ "SAE_J2411_SWCAN",        0x1006 },
-			{ "SAE_J2740_UART",         0x1007 },
-			{ "KW_UART",                0x1008 },
-		};
-		for (size_t i = 0; i < sizeof(bt) / sizeof(bt[0]); i++) {
-			if (strcmp(pShortName, bt[i].name) == 0) {
-				*pId = bt[i].id;
-				break;
-			}
-		}
-		break;
-	}
-
-	/* =====================================================================
-	* PROTOCOL (PDU_OBJT_PROTOCOL)
-	* =================================================================== */
-	case PDU_OBJT_PROTOCOL:
-	{
-		static const struct { const char *name; T_PDU_UINT32 id; } proto[] = {
-			{ "SAE_J2190_on_SAE_J1850_VPW",   PROTO_ID_J2190_J1850VPW },
-			{ "ISO_15031_5_on_SAE_J1850_VPW", PROTO_ID_ISO15031_J1850VPW },
-			{ "ISO_OBD_on_SAE_J1850",         PROTO_ID_ISOOB_J1850 },
-
-			{ "SAE_J2190_on_ISO_9141_2",      0x2001 },
-			{ "ISO_15031_5_on_ISO_15765_4",   0x2002 },
-			{ "ISO_14230_3_on_ISO_14230_2",   0x2003 },
-			{ "ISO_15765_3_on_ISO_15765_2",   0x2004 },
-			{ "SAE_J1939_73_on_SAE_J1939_21", 0x2005 },
-			{ "ISO_11898_RAW",                0x2006 },
-			{ "XDE_5024_on_XDE_5024_UART",    0x2007 },
-			{ "KW82_on_KW_UART",              0x2008 },
-			{ "KW81_on_KW_UART",              0x2009 },
-			{ "KW309_on_KW_UART",             0x200A },
-		};
-		for (size_t i = 0; i < sizeof(proto) / sizeof(proto[0]); i++) {
-			if (strcmp(pShortName, proto[i].name) == 0) {
-				*pId = proto[i].id;
-				break;
-			}
-		}
-		break;
-	}
-
-	/* =====================================================================
-	* RESOURCE (PDU_OBJT_RESOURCE)
-	* =================================================================== */
-	case PDU_OBJT_RESOURCE:
-		for (int i = 0; i < NUM_RESOURCES; i++) {
-			if (strcmp(pShortName, g_Resources[i].ShortName) == 0) {
-				*pId = g_Resources[i].ResourceId;
-				break;
-			}
-		}
-		break;
-
-		/* =====================================================================
-		* COMPARAM (PDU_OBJT_COMPARAM)
-		* =================================================================== */
-	case PDU_OBJT_COMPARAM:
-	{
-		static const struct { const char *name; T_PDU_UINT32 id; } cp[] = {
-
-			/* BUSTYPE-level */
-			{ "CP_Baudrate",                 1 },
-			{ "CP_J1850IFRCtrl",             12 },
-
-			/* Timing */
-			{ "CP_P2Max",                    112 },
-			{ "CP_P2Min",                    111 },
-			{ "CP_P2Star",                   113 },
-			{ "CP_P3Min",                    114 },
-			{ "CP_P3Max",                    115 },
-			{ "CP_P3Phys",                   116 },
-			{ "CP_CyclicRespTimeout",        117 },
-
-			/* Loopback / Indication */
-			{ "CP_Loopback",                 118 },
-			{ "CP_TransmitIndEnable",        119 },
-			{ "CP_StartMsgIndEnable",        120 },
-
-			/* Tester Present family */
-			{ "CP_TesterPresentHandling",    121 },
-			{ "CP_TesterPresentTime",        122 },
-			{ "CP_TesterPresentMessage",     123 },
-			{ "CP_TesterPresentAddrMode",    124 },
-			{ "CP_TesterPresentFormatCtrl",  125 },
-			{ "CP_TesterPresentReqRsp",      126 },
-			{ "CP_TesterPresentSendType",    127 },
-			{ "CP_TesterPresentExpPosResp",  128 },
-			{ "CP_TesterPresentExpNegResp",  129 },
-
-			/* RC21 / RC23 / RC78 */
-			{ "CP_RC21Handling",             130 },
-			{ "CP_RC21RequestTime",          131 },
-			{ "CP_RC21CompletionTimeout",    132 },
-			{ "CP_RC23Handling",             133 },
-			{ "CP_RC23RequestTime",          134 },
-			{ "CP_RC23CompletionTimeout",    135 },
-			{ "CP_HeaderFormatJ1850",        136 },
-			{ "CP_RC78Handling",             137 },
-			{ "CP_RC78CompletionTimeout",    138 },
-
-			/* ECU Comm / addressing */
-			{ "CP_RCByteOffset",             139 },
-			{ "CP_RepeatReqCountApp",        140 },
-			{ "CP_RepeatReqCountTrans",      141 },
-			{ "CP_RequestAddrMode",          142 },
-			{ "CP_EcuRespSourceAddr",        143 },
-			{ "CP_EcuRespSourceAddress",     143 },
-			{ "CP_TesterSourceAddr",         144 },
-			{ "CP_PhysReqFormatPrioType",    145 },
-			{ "CP_PhysReqFormatPriorityType", 145 },
-			{ "CP_PhysReqTargetAddr",        146 },
-			{ "CP_PhysRespFormatPrioType",   147 },
-			{ "CP_PhysRespFormatPriorityType", 147 },
-			{ "CP_FuncReqFormatPrioType",    148 },
-			{ "CP_FuncReqFormatPriorityType", 148 },
-			{ "CP_FuncReqTargetAddr",        149 },
-			{ "CP_FuncRespFormatPrioType",   150 },
-			{ "CP_FuncRespFormatPriorityType", 150 },
-			{ "CP_FuncRespTargetAddr",       151 },
-			{ "CP_EnableConcatenation",      152 },
-			{ "CP_FillerByte",               153 },
-			{ "CP_FillerByteHandling",       154 },
-			{ "CP_FillerByteLength",         155 },
-			{ "CP_SuspendQueueOnError",      156 },
-			{ "CP_EnablePerfTest",           157 },
-			{ "CP_ChangeSpeedCtrl",          158 },
-			{ "CP_ChangeSpeedRate",          159 },
-			{ "CP_ChangeSpeedResCtrl",       160 },
-			{ "CP_ChangeSpeedTxDelay",       161 },
-			{ "CP_ChangeSpeedMessage",       162 },
-			{ "CP_TerminationType",          163 },
-			{ "CP_ByteCountOffset",          164 },
-			{ "CP_MessageScheduler",         165 },
-
-			/* Extra ones Tech2Win probes � stub IDs */
-			{ "CP_5BaudAddressPhys",         0x3001 },
-			{ "CP_5BaudMode",                0x3002 },
-			{ "CP_As",                       0x3003 },
-			{ "CP_Bs",                       0x3004 },
-			{ "CP_HeaderFormatKW",           0x3005 },
-			{ "CP_InitializationSettings",   0x3006 },
-			{ "CP_P4Max",                    0x3007 },
-			{ "CP_P4Min",                    0x3008 },
-			{ "CP_TIdle",                    0x3009 },
-			{ "CP_TInil",                    0x300A },
-			{ "CP_TWup",                     0x300B },
-			{ "CP_W1Max",                    0x300C },
-			{ "CP_W1Min",                    0x300D },
-			{ "CP_W2Max",                    0x300E },
-			{ "CP_W2Min",                    0x300F },
-			{ "CP_W3Max",                    0x3010 },
-			{ "CP_W3Min",                    0x3011 },
-			{ "CP_W4Max",                    0x3012 },
-			{ "CP_W4Min",                    0x3013 },
-
-			{ "CP_BitSamplePoint",           0x3014 },
-			{ "CP_SamplesPerBit",            0x3015 },
-			{ "CP_SyncJumpWidth",            0x3016 },
-			{ "CP_K_L_LineInit",             0x3017 },
-
-			{ "CP_CanFillerByte",            0x3018 },
-			{ "CP_CanFillerByteHandling",    0x3019 },
-			{ "CP_CanPhysReqExtAddr",        0x301A },
-			{ "CP_CanPhysReqFormat",         0x301B },
-			{ "CP_CanPhysReqId",             0x301C },
-			{ "CP_CanRespUSDTExtAddr",       0x301D },
-			{ "CP_CanRespUSDTFormat",        0x301E },
-			{ "CP_CanRespUSDTId",            0x301F },
-			{ "CP_CanRespUUDTExtAddr",       0x3020 },
-			{ "CP_CanRespUUDTFormat",        0x3021 },
-			{ "CP_CanRespUUDTId",            0x3022 },
-
-			{ "CP_P3Min_J2740",              0x3023 },
-			{ "CP_SetPollResponse",          0x3024 },
-			{ "CP_SetRelinquishMastership",  0x3025 },
-			{ "CP_SwCan_HighVoltage",        0x3026 },
-		};
-
-		for (size_t i = 0; i < sizeof(cp) / sizeof(cp[0]); i++) {
-			if (strcmp(pShortName, cp[i].name) == 0) {
-				*pId = cp[i].id;
-				break;
-			}
-		}
-
-		if (*pId == PDU_ID_UNDEF)
-			*pId = 0x3FFF;   /* generic �supported� placeholder */
-
-		break;
-	}
-
-	/* =====================================================================
-	* IO_CTRL (PDU_OBJT_IO_CTRL)
-	* =================================================================== */
-	case PDU_OBJT_IO_CTRL:
-	{
-		static const struct { const char *name; T_PDU_UINT32 id; } io[] = {
-			{ "PDU_IOCTL_RESET",                 PDU_IOCTL_RESET },
-			{ "PDU_IOCTL_CLEAR_TX_QUEUE",        PDU_IOCTL_CLEAR_TX_QUEUE },
-			{ "PDU_IOCTL_CLEAR_RX_QUEUE",        PDU_IOCTL_CLEAR_RX_QUEUE },
-			{ "PDU_IOCTL_GENERIC",               PDU_IOCTL_GENERIC },
-			{ "PDU_IOCTL_READ_VBATT",            PDU_IOCTL_READ_VBATT },
-			{ "PDU_IOCTL_START_MSG_FILTER",      PDU_IOCTL_START_MSG_FILTER },
-			{ "PDU_IOCTL_STOP_MSG_FILTER",       PDU_IOCTL_STOP_MSG_FILTER },
-			{ "PDU_IOCTL_CLEAR_MSG_FILTER",      PDU_IOCTL_CLEAR_MSG_FILTER },
-
-			{ "PDU_IOCTL_SET_PROG_VOLTAGE",      PDU_IOCTL_SET_PROG_VOLTAGE },
-			{ "PDU_IOCTL_READ_PROG_VOLTAGE",     PDU_IOCTL_READ_PROG_VOLTAGE },
-			{ "PDU_IOCTL_SET_BUFFER_SIZE",       PDU_IOCTL_SET_BUFFER_SIZE },
-			{ "PDU_IOCTL_GET_CABLE_ID",          PDU_IOCTL_GET_CABLE_ID },
-			{ "PDU_IOCTL_SET_EVENT_QUEUE_PROPS", PDU_IOCTL_SET_EVENT_QUEUE_PROPS },
-			{ "PDU_IOCTL_SEND_BREAK",            PDU_IOCTL_SEND_BREAK },
-			{ "PDU_IOCTL_READ_IGNITION_SENSE",   PDU_IOCTL_READ_IGNITION_SENSE },
-			{ "PDU_IOCTL_CLEAR_TX_PENDING",      PDU_IOCTL_CLEAR_TX_PENDING },
-		};
-		for (size_t i = 0; i < sizeof(io) / sizeof(io[0]); i++) {
-			if (strcmp(pShortName, io[i].name) == 0) {
-				*pId = io[i].id;
-				break;
-			}
-		}
-		break;
-	}
-
-	/* =====================================================================
-	* PINTYPE (PDU_OBJT_PINTYPE)
-	* =================================================================== */
-	case PDU_OBJT_PINTYPE:
-	{
-		static const struct { const char *name; T_PDU_UINT32 id; } pt[] = {
-			{ "HI",     1 },
-			{ "LOW",    2 },
-			{ "K",      3 },
-			{ "L",      4 },
-			{ "PLUS",   7 },
-			{ "SINGLE", 9 },
-		};
-		for (size_t i = 0; i < sizeof(pt) / sizeof(pt[0]); i++) {
-			if (strcmp(pShortName, pt[i].name) == 0) {
-				*pId = pt[i].id;
-				break;
-			}
-		}
-		break;
-	}
-
-	default:
-		break;
-	}
-
-	logmsg("PDUGetObjectId: EXIT id=%u", *pId);
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUSetComParam � accept everything, store basic UINT32 values
-* ========================================================================= */
-PDU_API T_PDU_UINT32 PDU_CALL PDUSetComParam(
-	T_PDU_UINT32   hMod,
-	T_PDU_UINT32   hCLL,
-	PDU_PARAM_ITEM *pParamItem)
-{
-	UNUSED(hMod);
-
-	if (!g.Constructed)
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-
-	if (!pParamItem || !pParamItem->pComParamData)
-		return PDU_ERR_INVALID_PARAMETERS;
-
-	CP_STORE *store = GetCpStore(hCLL);
-	if (!store)
-		return PDU_ERR_INVALID_HANDLE;
-
-	if (pParamItem->ComParamDataType != PDU_PT_UNUM32) {
-		LOG1("PDUSetComParam: unsupported data type 0x%08X", pParamItem->ComParamDataType);
-		return PDU_ERR_COMPARAM_NOT_SUPPORTED;
-	}
-
-	UNUM32 pid = pParamItem->ComParamId;
-	UNUM32 val = *(UNUM32*)pParamItem->pComParamData;
-
-	CpSet(store, pid, val);
-
-	LOG1("PDUSetComParam: hCLL=%u ParamId=%u Val=%u", hCLL, pid, val);
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUGetComParam � return stored values or sane defaults
-* ========================================================================= */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetComParam(
-    T_PDU_UINT32    hMod,
-    T_PDU_UINT32    hCLL,
-    T_PDU_UINT32    ParamId,
-    PDU_PARAM_ITEM **ppParamItem)
-{
-    UNUSED(hMod);
-
-    if (!g.Constructed)
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-
-    if (!ppParamItem)
+    }
+    if (!pModuleIdList) {
+        LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_INVALID_PARAMETERS;
+    }
 
-    CP_STORE *store = GetCpStore(hCLL);
-    if (!store)
+    item = (PDU_MODULE_ITEM *)calloc(1, sizeof(PDU_MODULE_ITEM));
+    if (!item) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
+    item->ItemType = PDU_IT_MODULE_ID;
+    item->NumEntries = (UNUM32)g.NumModules;
+
+    if (g.NumModules > 0) {
+        PDU_MODULE_DATA *mods = (PDU_MODULE_DATA *)calloc(g.NumModules, sizeof(PDU_MODULE_DATA));
+        if (!mods) {
+            free(item);
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_FCT_FAILED;
+        }
+        mods[0].ModuleTypeId = MDI2_MODULE_TYPE_ID;
+        mods[0].hMod = g.ModuleHandle;
+        mods[0].ModuleStatus = g.ModuleStatus;
+        mods[0].pVendorModuleName = pdu_strdup("VendorName='Bosch' ModuleName='MDI2' SerialNumber='22124708'");
+        mods[0].pVendorAdditionalInfo = pdu_strdup("IFType='USB' IPAddress='192.168.171.2'");
+        item->pModuleData = mods;
+
+        logmsg("PDUGetModuleIds: mod[0] hMod=%u TypeId=%u Status=0x%04X",
+            mods[0].hMod, mods[0].ModuleTypeId, mods[0].ModuleStatus);
+    }
+
+    *pModuleIdList = item;
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUModuleConnect(UNUM32 hMod)
+{
+    LOG1("PDUModuleConnect: ENTER hMod=0x%08X", hMod);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (g.NumModules == 0 || (hMod != g.ModuleHandle && hMod != PDU_HANDLE_UNDEF)) {
+        LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_INVALID_HANDLE;
-
-    UNUM32 val = 0;
-    int found = CpGet(store, ParamId, &val);
-    if (!found) {
-        // For now: default 0. You can plug in spec defaults here later.
-        val = 0;
     }
-
-    PDU_PARAM_ITEM *item = (PDU_PARAM_ITEM*)calloc(1, sizeof(PDU_PARAM_ITEM));
-    if (!item)
-        return PDU_ERR_FCT_FAILED;
-
-    UNUM32 *pVal = (UNUM32*)malloc(sizeof(UNUM32));
-    if (!pVal) {
-        free(item);
+    if (g.ModuleStatus == PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+    }
+    if (g.ModuleStatus != PDU_MODST_AVAIL) {
+        LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_FCT_FAILED;
     }
-    *pVal = val;
 
-    item->ItemType         = PDU_IT_PARAM;
-    item->ComParamId       = ParamId;
-    item->ComParamDataType = PDU_PT_UNUM32;
-    item->ComParamClass    = PDU_PC_PROTOCOL;  // or PDU_PC_BUSTYPE for CP_Baudrate if you care
-    item->pComParamData    = pVal;
+    if (!g.DeviceOpen && g.pfOpen) {
+        long r = g.pfOpen(NULL, &g.J2534DeviceID);
+        if (r != J2534_STATUS_NOERROR) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_COMM_PC_TO_VCI_FAILED;
+        }
+        g.DeviceOpen = 1;
+    }
 
-    *ppParamItem = item;
+    g.ModuleStatus = PDU_MODST_READY;
+    LOG0("PDUModuleConnect: ModuleStatus -> PDU_MODST_READY");
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
 
-    LOG1("PDUGetComParam: hCLL=%u ParamId=%u Val=%u", hCLL, ParamId, val);
+PDU_API T_PDU_ERROR PDU_CALL PDUModuleDisconnect(UNUM32 hMod)
+{
+    int i;
+    LOG1("PDUModuleDisconnect: ENTER hMod=0x%08X", hMod);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (g.NumModules == 0 || (hMod != g.ModuleHandle && hMod != PDU_HANDLE_UNDEF)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    for (i = 0; i < MAX_CONNECTIONS; i++) {
+        if (g.Connections[i].InUse) {
+            DestroyCllSlot(&g.Connections[i], NULL);
+        }
+    }
+    evq_clear(&g.ModuleEvtQ);
+    g.ModuleCallback = NULL;
+
+    /* Table 3 Action 8: if lost comm occurred, increment module handle if re-detected */
+    if (g.ModLastError == PDU_ERR_EVT_LOST_COMM_TO_VCI) {
+        g.ModuleHandle++;
+        g.ModLastError = PDU_ERR_EVT_NOERROR;
+    }
+    g.ModuleStatus = PDU_MODST_AVAIL;
+
+    LOG0("PDUModuleDisconnect: ModuleStatus -> PDU_MODST_AVAIL");
+    LeaveCriticalSection(&g.GlobalLock);
     return PDU_STATUS_NOERROR;
 }
 
 /* =========================================================================
-* PDUCreateComLogicalLink � PassThruConnect J1850VPW @ 10400 baud
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUCreateComLogicalLink(
-	T_PDU_UINT32   hMod,
-	PDU_RSC_DATA  *pRscData,
-	T_PDU_UINT32   resourceId,
-	void          *pCllTag,
-	T_PDU_UINT32  *phCLL,
-	PDU_FLAG_DATA *pCllCreateFlag)
+ * 9.4.5 PDUGetVersion, 9.4.31 PDUGetTimestamp, 9.4.6 PDUGetStatus, 9.4.7 PDUGetLastError
+ * ========================================================================= */
+PDU_API T_PDU_ERROR PDU_CALL PDUGetVersion(UNUM32 hMod, PDU_VERSION_DATA *pVersionData)
 {
-	logmsg("PDUCreateComLogicalLink: CALLED");
-	UNUSED(hMod);
-	UNUSED(pCllTag);
-	UNUSED(pCllCreateFlag);
-
-	if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	if (!g.DeviceOpen)  return PDU_ERR_MODULE_NOT_CONNECTED;
-	if (!phCLL)         return PDU_ERR_INVALID_PARAMETERS;
-
-	T_PDU_UINT32 finalResourceId = resourceId;
-	T_PDU_UINT32 finalProtocolId = 0;
-	T_PDU_UINT32 finalBusTypeId = 0;
-
-	if (resourceId != PDU_ID_UNDEF) {
-		for (int i = 0; i < NUM_RESOURCES; i++) {
-			if (g_Resources[i].ResourceId == resourceId) {
-				finalProtocolId = g_Resources[i].ProtocolId;
-				finalBusTypeId = g_Resources[i].BusTypeId;
-				break;
-			}
-		}
-	}
-	else if (pRscData) {
-		finalProtocolId = pRscData->ProtocolId;
-		finalBusTypeId = pRscData->BusTypeId;
-	}
-
-	logmsg("PDUCreateComLogicalLink: resourceId=%u BusTypeId=%u ProtoId=%u",
-		finalResourceId, finalBusTypeId, finalProtocolId);
-
-	// For now, we only support J1850 VPW (BusType 11)
-	if (finalBusTypeId != BUSTYPE_J1850_VPW && finalBusTypeId != 0) {
-		logmsg("PDUCreateComLogicalLink: WARNING - requested non-VPW bus %u, forcing VPW", finalBusTypeId);
-	}
-
-	// reuse existing channel
-	for (int i = 0; i < MAX_CONNECTIONS; i++) {
-		if (g.Connections[i].InUse && g.Connections[i].ChannelOpen) {
-			logmsg("PDUCreateComLogicalLink: reusing existing channel slot %d chanID=%lu",
-				i, g.Connections[i].J2534ChannelID);
-			*phCLL = i;
-			return PDU_STATUS_NOERROR;
-		}
-	}
-
-	T_PDU_UINT32 hConn;
-	if (!AllocConn(&hConn)) return PDU_ERR_FCT_FAILED;
-
-	PDU_CONN_STATE *c = &g.Connections[hConn];
-	c->ResourceId = finalResourceId;
-	c->ModHandle = hMod;
-
-	unsigned long chanID = 0;
-	long protocolID = J2534_J1850VPW;
-	long baudrate = 10400;
-	logmsg("pfConnect dev=%lu proto=%ld flags=0 baud=%ld",
-		g.J2534DeviceID, protocolID, baudrate);
-	long ret = g.pfConnect(g.J2534DeviceID, protocolID, 0, baudrate, &chanID);
-	logmsg("pfConnect ret=%ld chanID=%lu", ret, chanID);
-
-	if (ret != J2534_STATUS_NOERROR) {
-		FreeConn(hConn);
-		return PDU_ERR_FCT_FAILED;
-	}
-
-	c->J2534ChannelID = chanID;
-	c->ChannelOpen = 1;
-
-	*phCLL = hConn;
-
-	logmsg("PDUCreateComLogicalLink: EXIT OK hCLL=%u chanID=%lu", hConn, chanID);
-	return PDU_STATUS_NOERROR;
-}
-
-
-/* =========================================================================
-* PDUDestroyComLogicalLink
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUDestroyComLogicalLink(T_PDU_UINT32 hMod, T_PDU_UINT32 hConn)
-{
-	logmsg("PDUDestroyComLogicalLink: CALLED");
-	UNUSED(hMod);
-
-	if (!g.Constructed)
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-
-	// Accept undefined handles safely
-	if (hConn == PDU_ID_UNDEF || hConn == 0xFFFFFFFF) {
-		logmsg("PDUDestroyComLogicalLink: hConn is UNDEF, returning NOERROR");
-		return PDU_STATUS_NOERROR;
-	}
-
-	PDU_CONN_STATE *c = GetConn(hConn);
-
-	// If no connection exists, return success (Tech2Win expects this)
-	if (!c) {
-		logmsg("PDUDestroyComLogicalLink: no such connection, returning NOERROR");
-		return PDU_STATUS_NOERROR;
-	}
-
-	// Normal cleanup path
-	StopRxThread(c);
-
-	if (c->J2534FilterID != (unsigned long)-1) {
-		g.pfStopFilter(c->J2534ChannelID, c->J2534FilterID);
-		c->J2534FilterID = (unsigned long)-1;
-	}
-
-	if (c->J2534ChannelID != (unsigned long)-1) {
-		g.pfDisconnect(c->J2534ChannelID);
-		c->J2534ChannelID = (unsigned long)-1;
-	}
-
-	FreeConn(hConn);
-	return PDU_STATUS_NOERROR;
-}
-
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUConnect(T_PDU_UINT32 hMod, T_PDU_UINT32 hConn)
-{
-	PDU_CONN_STATE *c;
-	PDU_EVENT_ITEM *ev;
-	DWORD *status;
-
-	logmsg("PDUConnect: CALLED");
-
-	UNUSED(hMod);
-
-	if (!g.Constructed) {
-		logmsg("PDUConnect: g.Constructed == 0");
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	}
-
-	if (hConn == PDU_ID_UNDEF || hConn == 0xFFFFFFFF) {
-		logmsg("PDUConnect: hConn is UNDEF, returning NOERROR");
-		return PDU_STATUS_NOERROR;
-	}
-
-	c = GetConn(hConn);
-	if (!c) {
-		logmsg("PDUConnect: no such connection, returning NOERROR");
-		return PDU_STATUS_NOERROR;
-	}
-
-	if (!c->ChannelOpen) {
-		logmsg("PDUConnect: Channel not open yet, returning NOERROR");
-		return PDU_STATUS_NOERROR;
-	}
-
-	if (c->Connected) {
-		logmsg("PDUConnect: already connected");
-		return PDU_STATUS_NOERROR;
-	}
-
-	/* 1) Sync working -> active config */
-	if (c->pWorkingURID) {
-		logmsg("PDUConnect: syncing existing URID table");
-		Cll_SyncURID(c);
-	}
-	else {
-		logmsg("PDUConnect: no working URID table yet");
-	}
-
-	/* 2) Configure filtering only if client did NOT override via PDUIoCtl */
-	// Always rebuild hardware filters for basic RX
-	logmsg("PDUConnect: building hardware filters regardless");
-	RebuildJ2534Filters(c);
-
-	// THEN apply software override on top
-	if (c->FilterActive) {
-		logmsg("PDUConnect: software filters also active");
-	}
-
-	else {
-		logmsg("PDUConnect: client filter override active, skipping default filter rebuild");
-	}
-
-	/* 3) Mark ONLINE + push event */
-	c->Connected = 1;
-	c->CllState = PDU_CLLST_ONLINE;
-
-	ev = (PDU_EVENT_ITEM*)calloc(1, sizeof(PDU_EVENT_ITEM));
-	status = (DWORD*)calloc(1, sizeof(DWORD));
-
-	if (ev && status) {
-		*status = PDU_CLLST_ONLINE;
-		ev->ItemType = PDU_IT_STATUS;
-		ev->hCoPrimitive = PDU_HANDLE_UNDEF;
-		ev->Timestamp = GetTickCount();
-		ev->pData = status;
-
-		if (!evq_push(&c->EvtQ, ev)) {
-			free(status);
-			free(ev);
-		}
-		else {
-			/* Notify Tech2Win that the CLL is now ONLINE so it
-			 * proceeds to PDUSetUniqueRespIdTable + PDUStartComPrimitive. */
-			if (g.EventCallback) {
-				g.EventCallback(PDU_IT_STATUS,
-					1,
-					(T_PDU_UINT32)(c - g.Connections),
-					NULL,
-					g.pCallbackUserData);
-			}
-		}
-	}
-	else {
-		if (status) free(status);
-		if (ev) free(ev);
-	}
-
-	/* 4) Start RX thread */
-	StartRxThread(c);
-
-	logmsg("PDUConnect: EXIT OK");
-	return PDU_STATUS_NOERROR;
-}
-
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUDisconnect(T_PDU_UINT32 hMod, T_PDU_UINT32 hConn)
-{
-	logmsg("PDUDisconnect: CALLED");
-	UNUSED(hMod);
-
-	if (!g.Constructed)
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-
-	// Accept undefined handles safely
-	if (hConn == PDU_ID_UNDEF || hConn == 0xFFFFFFFF) {
-		logmsg("PDUDisconnect: hConn is UNDEF, returning NOERROR");
-		return PDU_STATUS_NOERROR;
-	}
-
-	PDU_CONN_STATE *c = GetConn(hConn);
-
-	// If no connection exists, return success (Tech2Win expects this)
-	if (!c) {
-		logmsg("PDUDisconnect: no such connection, returning NOERROR");
-		return PDU_STATUS_NOERROR;
-	}
-
-	// Normal cleanup path
-	StopRxThread(c);
-
-	if (c->J2534FilterID != (unsigned long)-1) {
-		g.pfStopFilter(c->J2534ChannelID, c->J2534FilterID);
-		c->J2534FilterID = (unsigned long)-1;
-	}
-
-	c->Connected = 0;
-
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUStartComPrimitive
-* Tech2Win ? PDUStartComPrimitive ? your DLL ? PassThruWriteMsgs ? SM2
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUStartComPrimitive(
-	T_PDU_UINT32  hMod,
-	T_PDU_UINT32  hConn,
-	T_PDU_UINT32  CoPrimitiveType,
-	T_PDU_UINT32  CoPrimitiveDataSize,
-	T_PDU_UINT8  *pCoPrimitiveData,
-	PDU_COP_CTRL_DATA *pCopCtrlData,
-	PDU_ITEM      *pCopTag,
-	T_PDU_UINT32  *pHCoPrimitive)
-{
-	logmsg("PDUStartComPrimitive: CALLED");
-
-	UNUSED(hMod);
-	UNUSED(pCopTag);
-
-	if (!g.Constructed) {
-		logmsg("PDUStartComPrimitive: g.Constructed == 0");
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	}
-
-	PDU_CONN_STATE *c = GetConn(hConn);
-	if (!c) {
-		logmsg("PDUStartComPrimitive: invalid/no open channel (c=%p)", c);
-		return PDU_ERR_MODULE_NOT_CONNECTED;
-	}
-
-	c->ResultCount = 0;
-
-	if (pCopCtrlData && pCopCtrlData->NumReceiveCycles > 0) {
-		c->ExpectedResults = pCopCtrlData->NumReceiveCycles;
-	}
-	else {
-		c->ExpectedResults = 1;
-	}
-
-	T_PDU_INT32 NumReceiveCycles = 1;
-	if (pCopCtrlData) {
-		NumReceiveCycles = pCopCtrlData->NumReceiveCycles;
-		logmsg("PDUStartComPrimitive: CoPType=0x%08lX NumSend=%d NumRecv=%d",
-			CoPrimitiveType, pCopCtrlData->NumSendCycles, NumReceiveCycles);
-	}
-
-	static T_PDU_UINT32 s_NextCoPrim = 1;
-	T_PDU_UINT32 hCoPrim = s_NextCoPrim++;
-	if (s_NextCoPrim == PDU_HANDLE_UNDEF) s_NextCoPrim = 1;
-
-	if (pHCoPrimitive) *pHCoPrimitive = hCoPrim;
-
-	c->LastCoPrimHandle = hCoPrim;
-	c->LastCoPrimTime = GetTickCount();
-
-	if (!pCoPrimitiveData || CoPrimitiveDataSize == 0) {
-		logmsg("PDUStartComPrimitive: receive-only primitive NumReceiveCycles=%d", NumReceiveCycles);
-
-		if (NumReceiveCycles != -1) {
-			PDU_EVENT_ITEM *evFin = (PDU_EVENT_ITEM*)calloc(1, sizeof(PDU_EVENT_ITEM));
-			T_PDU_UINT32 *pStat = (T_PDU_UINT32*)calloc(1, sizeof(T_PDU_UINT32));
-			*pStat = PDU_COPST_FINISHED;
-			evFin->ItemType = PDU_IT_STATUS;
-			evFin->hCoPrimitive = hCoPrim;
-			evFin->pData = pStat;
-			evq_push(&c->EvtQ, evFin);
-
-			if (CoPrimitiveType == PDU_COPT_STARTCOMM) {
-				PDU_EVENT_ITEM *evComm = (PDU_EVENT_ITEM*)calloc(1, sizeof(PDU_EVENT_ITEM));
-				T_PDU_UINT32 *pComm = (T_PDU_UINT32*)calloc(1, sizeof(T_PDU_UINT32));
-				*pComm = PDU_CLLST_COMM_STARTED;
-				evComm->ItemType = PDU_IT_STATUS;
-				evComm->hCoPrimitive = PDU_HANDLE_UNDEF;
-				evComm->pData = pComm;
-				evq_push(&c->EvtQ, evComm);
-			}
-		}
-		else {
-			logmsg("PDUStartComPrimitive: infinite receive primitive, NOT pushing FINISHED");
-		}
-
-		c->PrimitiveActive = 0;
-
-		return PDU_STATUS_NOERROR;
-	}
-
-	if (CoPrimitiveDataSize > J2534_MAX_DATA_SIZE) {
-		logmsg("PDUStartComPrimitive: size %u > J2534_MAX_DATA_SIZE", CoPrimitiveDataSize);
-		return PDU_ERR_INVALID_PARAMETERS;
-	}
-
-	PASSTHRU_MSG msg = { 0 };
-	msg.ProtocolID = J2534_J1850VPW;
-	msg.TxFlags = 0;
-	msg.DataSize = CoPrimitiveDataSize;
-	memcpy(msg.Data, pCoPrimitiveData, CoPrimitiveDataSize);
-
-	/* Mark primitive active. Per spec J.1.3.2.2, response header bytes
-	 * differ from request headers on J1850 VPW (e.g. request 0x68 ->
-	 * response 0x48). Do NOT gate RX on a specific header byte.
-	 * The URID table and software filters handle response matching. */
-	c->PrimitiveActive = 1;
-	c->ResultCount = 0;
-	c->LastCoPrimHandle = hCoPrim;
-	c->LastCoPrimTime = GetTickCount();
-
-	logmsg("PDUStartComPrimitive: primitive ACTIVE hCoPrim=%lu expectedResults=%d dataSize=%u",
-		hCoPrim, c->ExpectedResults, msg.DataSize);
-
-	unsigned long numMsgs = 1;
-	logmsg("PDUStartComPrimitive: calling pfWriteMsgs chan=%u size=%u",
-		c->J2534ChannelID, CoPrimitiveDataSize);
-
-	logmsg("PDUStartComPrimitive: data= %02X %02X %02X %02X %02X %02X %02X %02X",
-		msg.Data[0], msg.Data[1], msg.Data[2], msg.Data[3],
-		msg.Data[4], msg.Data[5], msg.Data[6], msg.Data[7]);
-
-	long ret = g.pfWriteMsgs(c->J2534ChannelID, &msg, &numMsgs, 500);
-	logmsg("PDUStartComPrimitive: pfWriteMsgs ret=%ld numMsgs=%lu", ret, numMsgs);
-
-	if (ret != J2534_STATUS_NOERROR) {
-		c->PrimitiveActive = 0;
-		return PDU_ERR_FCT_FAILED;
-	}
-
-	if (CoPrimitiveType == PDU_COPT_STARTCOMM) {
-		PDU_EVENT_ITEM *evComm = (PDU_EVENT_ITEM*)calloc(1, sizeof(PDU_EVENT_ITEM));
-		T_PDU_UINT32 *pCommStatus = (T_PDU_UINT32*)calloc(1, sizeof(T_PDU_UINT32));
-		*pCommStatus = PDU_CLLST_COMM_STARTED;
-		evComm->ItemType = PDU_IT_STATUS;
-		evComm->hCoPrimitive = PDU_HANDLE_UNDEF;
-		evComm->pData = pCommStatus;
-		evq_push(&c->EvtQ, evComm);
-	}
-
-	logmsg("PDUStartComPrimitive: EXIT OK hCoPrim=%lu active=%d expectedResults=%d",
-		hCoPrim, c->PrimitiveActive, c->ExpectedResults);
-
-	return PDU_STATUS_NOERROR;
-}
-
-
-/* =========================================================================
-* PDUCancelComPrimitive
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUCancelComPrimitive(T_PDU_UINT32 hMod, T_PDU_UINT32 hConn, T_PDU_UINT32 hCoPrimitive)
-{
-	logmsg("PDUCancelComPrimitive: CALLED");
-	UNUSED(hMod); UNUSED(hConn); UNUSED(hCoPrimitive);
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUGetEventItem
-* Tech2Win calls this ? DLL pops one item from queue populated by RX thread
-*
-* SM2 ? PassThruReadMsgs ? RxThread ? evq_push ? PDUGetEventItem ? Tech2Win
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetEventItem(T_PDU_UINT32 hMod,
-	T_PDU_UINT32 hConn, PDU_EVENT_ITEM **ppEventItem)
-{
-	logmsg("PDUGetEventItem: ENTER hMod=%u hConn=%u", hMod, hConn);
-	UNUSED(hMod);
-
-	if (!g.Constructed)        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	if (!ppEventItem)          return PDU_ERR_INVALID_PARAMETERS;
-
-	*ppEventItem = NULL;
-
-	// Module-level event request
-	if (hConn == PDU_HANDLE_UNDEF || hConn == 0xFFFFFFFF) {
-		PDU_EVENT_ITEM *ev = evq_pop(&g_ModuleEvtQ);
-		if (ev) {
-			*ppEventItem = ev;
-			ev->pCoPTag = g.pCallbackUserData;
-			logmsg("PDUGetEventItem: returning module event type=0x%04lX", ev->ItemType);
-			return PDU_STATUS_NOERROR;
-		}
-		return PDU_ERR_EVENT_QUEUE_EMPTY;
-	}
-
-	// Connection-level event request
-	PDU_CONN_STATE *c = GetConn(hConn);
-	if (!c) return PDU_ERR_INVALID_PARAMETERS;
-
-	PDU_EVENT_ITEM *ev = evq_pop(&c->EvtQ);
-	if (ev) {
-		*ppEventItem = ev;
-		ev->pCoPTag = g.pCallbackUserData;
-		logmsg("PDUGetEventItem: returning event type=0x%04lX hConn=%u",
-			ev->ItemType, hConn);
-		if (ev->ItemType == PDU_IT_RESULT) {
-			PDU_RESULT_DATA *r = (PDU_RESULT_DATA*)ev->pData;
-			logmsg("PDUGetEventItem:   Result ID=0x%08X Size=%u", 
-				r ? r->UniqueRespIdentifier : 0, r ? r->NumDataBytes : 0);
-		}
-		return PDU_STATUS_NOERROR;
-	}
-
-	return PDU_ERR_EVENT_QUEUE_EMPTY;
-}
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUSetUniqueRespIdTable(
-    T_PDU_UINT32 hMod,
-    T_PDU_UINT32 hConn,
-    PDU_UNIQUE_RESP_ID_TABLE_ITEM *pURIDTable)
-{
-    logmsg("PDUSetUniqueRespIdTable: ENTER hMod=%u hConn=%u pURIDTable=%p",
-        hMod, hConn, pURIDTable);
-
-    UNUSED(hMod);
-
-    if (!g.Constructed)
+    LOG1("PDUGetVersion: ENTER hMod=%u pVer=%p", hMod, pVersionData);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-
-    if (hConn == PDU_ID_UNDEF || hConn == 0xFFFFFFFF)
+    }
+    if (!pVersionData) {
+        LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_INVALID_PARAMETERS;
-
-    PDU_CONN_STATE *c = GetConn(hConn);
-    if (!c)
+    }
+    if (hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
 
-	FreeWorkingURID(c->pWorkingURID);
-	c->pWorkingURID = NULL;
+    memset(pVersionData, 0, sizeof(PDU_VERSION_DATA));
+    pVersionData->MVCI_Part1StandardVersion = 33620224UL;
+    pVersionData->MVCI_Part2StandardVersion = 33685504UL;
+    pVersionData->HwSerialNumber = 22124708UL;
+    strncpy(pVersionData->HwName, "MDI2", sizeof(pVersionData->HwName) - 1);
+    pVersionData->HwVersion = 0x00020000UL;
+    pVersionData->HwDate = 637603840UL;
+    pVersionData->HwInterface = 1UL;
+    strncpy(pVersionData->FwName, "MDI2", sizeof(pVersionData->FwName) - 1);
+    pVersionData->FwVersion = 134440821UL;
+    pVersionData->FwDate = 788925952UL;
+    strncpy(pVersionData->VendorName, "Bosch", sizeof(pVersionData->VendorName) - 1);
+    strncpy(pVersionData->PDUApiSwName, "MDI PDU-API", sizeof(pVersionData->PDUApiSwName) - 1);
+    pVersionData->PDUApiSwVersion = 134440821UL;
+    pVersionData->PDUApiSwDate = 788925952UL;
 
-    if (!pURIDTable || pURIDTable->NumEntries == 0 || !pURIDTable->pUniqueData)
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUGetTimestamp(UNUM32 hMod, UNUM32 *pTimestamp)
+{
+    EnterCriticalSection(&g.GlobalLock);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pTimestamp) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    *pTimestamp = GetTimestampUs();
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUGetStatus(
+    UNUM32        hMod,
+    UNUM32        hCLL,
+    UNUM32        hCoP,
+    T_PDU_STATUS *pStatusCode,
+    UNUM32       *pTimestamp,
+    UNUM32       *pExtraInfo)
+{
+    PDU_CONN_STATE *c;
+    int i;
+
+    LOG1("PDUGetStatus: hMod=0x%08X hCLL=0x%08X hCoP=0x%08X", hMod, hCLL, hCoP);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pStatusCode || !pTimestamp || !pExtraInfo) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+
+    *pTimestamp = GetTimestampUs();
+    *pExtraInfo = 0;
+
+    /* 9.4.6.4: Module status (allowed before PDUModuleConnect per Table 14) */
+    if (hCLL == PDU_HANDLE_UNDEF) {
+        if (hCoP != PDU_HANDLE_UNDEF) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        *pStatusCode = g.ModuleStatus;
+        LeaveCriticalSection(&g.GlobalLock);
         return PDU_STATUS_NOERROR;
+    }
 
-    c->pWorkingURID = (PDU_UNIQUE_RESP_ID_TABLE_ITEM*)calloc(1, sizeof(PDU_UNIQUE_RESP_ID_TABLE_ITEM));
-    if (!c->pWorkingURID)
-        return PDU_ERR_FCT_FAILED;
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
 
-    c->pWorkingURID->ItemType = PDU_IT_UNIQUE_RESP_ID_TABLE;
-    c->pWorkingURID->NumEntries = pURIDTable->NumEntries;
+    /* CLL status */
+    if (hCoP == PDU_HANDLE_UNDEF) {
+        *pStatusCode = c->CllState;
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+    }
 
-    c->pWorkingURID->pUniqueData =
-        (PDU_ECU_UNIQUE_RESP_DATA*)calloc(c->pWorkingURID->NumEntries, sizeof(PDU_ECU_UNIQUE_RESP_DATA));
-    if (!c->pWorkingURID->pUniqueData)
-        goto fail;
+    /* CoP status */
+    for (i = 0; i < MAX_COPS_PER_CLL; i++) {
+        if (c->CoPs[i].InUse && c->CoPs[i].hCoP == hCoP) {
+            *pStatusCode = c->CoPs[i].State;
+            LOG1("PDUGetStatus: active CoP %u -> 0x%04X", hCoP, *pStatusCode);
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_STATUS_NOERROR;
+        }
+    }
+    if (LookupFinishedCoP(c, hCoP, pStatusCode)) {
+        LOG1("PDUGetStatus: finished CoP %u -> 0x%04X", hCoP, *pStatusCode);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+    }
 
-    for (UNUM32 i = 0; i < c->pWorkingURID->NumEntries; i++) {
-        PDU_ECU_UNIQUE_RESP_DATA *dst = &c->pWorkingURID->pUniqueData[i];
-        PDU_ECU_UNIQUE_RESP_DATA *src = &pURIDTable->pUniqueData[i];
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_ERR_INVALID_HANDLE;
+}
 
-        dst->UniqueRespIdentifier = src->UniqueRespIdentifier;
-        dst->NumParamItems = src->NumParamItems;
+PDU_API T_PDU_ERROR PDU_CALL PDUGetLastError(
+    UNUM32         hMod,
+    UNUM32         hCLL,
+    T_PDU_ERR_EVT *pErrorCode,
+    UNUM32        *phCoP,
+    UNUM32        *pTimestamp,
+    UNUM32        *pExtraErrorInfo)
+{
+    PDU_CONN_STATE *c;
 
-        logmsg("PDUSetUniqueRespIdTable: [%u] ID=0x%08X NumParams=%u", i, dst->UniqueRespIdentifier, dst->NumParamItems);
+    LOG1("PDUGetLastError: hMod=0x%08X hCLL=0x%08X", hMod, hCLL);
+    EnterCriticalSection(&g.GlobalLock);
 
-        if (dst->NumParamItems) {
-            dst->pParams = (PDU_PARAM_ITEM*)calloc(dst->NumParamItems, sizeof(PDU_PARAM_ITEM));
-            if (!dst->pParams)
-                goto fail;
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pErrorCode || !phCoP || !pTimestamp || !pExtraErrorInfo) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
 
-            for (UNUM32 p = 0; p < dst->NumParamItems; p++) {
-                DeepCopyParam(&dst->pParams[p], &src->pParams[p]);
-                logmsg("PDUSetUniqueRespIdTable:    Param[%u] ID=%u DataType=0x%X", 
-                    p, dst->pParams[p].ComParamId, dst->pParams[p].ComParamDataType);
+    if (hCLL == PDU_HANDLE_UNDEF) {
+        *pErrorCode = g.ModLastError;
+        *phCoP = PDU_HANDLE_UNDEF;
+        *pTimestamp = g.ModLastErrorTimestamp;
+        *pExtraErrorInfo = g.ModLastErrorExtra;
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+    }
+
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+
+    *pErrorCode = c->LastErrorCode;
+    *phCoP = c->LastErrorCoP;
+    *pTimestamp = c->LastErrorTimestamp;
+    *pExtraErrorInfo = c->LastErrorExtra;
+
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
+
+/* =========================================================================
+ * 9.4.23 PDUGetObjectId & PDUGetObjectIds (Strict MDI2.mdi VPW Catalog)
+ * ========================================================================= */
+static UNUM32 LookupMdfObjectId(UNUM32 pduObjectType, const CHAR8 *pShortname)
+{
+    size_t i;
+    if (!pShortname) return PDU_ID_UNDEF;
+
+    switch (pduObjectType) {
+    case PDU_OBJT_BUSTYPE:
+        if (strcmp(pShortname, "SAE_J1850_VPW") == 0) return BUSTYPE_J1850_VPW;
+        return PDU_ID_UNDEF;
+
+    case PDU_OBJT_PROTOCOL:
+        if (strcmp(pShortname, "SAE_J2190_on_SAE_J1850_VPW") == 0) return PROTO_ID_J2190_J1850VPW;
+        if (strcmp(pShortname, "ISO_15031_5_on_SAE_J1850_VPW") == 0) return PROTO_ID_ISO15031_J1850VPW;
+        if (strcmp(pShortname, "ISO_OBD_on_SAE_J1850") == 0) return PROTO_ID_ISOOB_J1850;
+        return PDU_ID_UNDEF;
+
+    case PDU_OBJT_RESOURCE:
+        for (i = 0; i < NUM_RESOURCES; i++) {
+            if (strcmp(pShortname, g_Resources[i].ShortName) == 0) {
+                return g_Resources[i].ResourceId;
+            }
+        }
+        return PDU_ID_UNDEF;
+
+    case PDU_OBJT_PINTYPE:
+        if (strcmp(pShortname, "HI") == 0) return 1UL;
+        if (strcmp(pShortname, "LOW") == 0) return 2UL;
+        if (strcmp(pShortname, "K") == 0) return 3UL;
+        if (strcmp(pShortname, "L") == 0) return 4UL;
+        if (strcmp(pShortname, "PLUS") == 0) return PINTYPE_PLUS;
+        if (strcmp(pShortname, "SINGLE") == 0) return 9UL;
+        return PDU_ID_UNDEF;
+
+    case PDU_OBJT_IO_CTRL: {
+        static const struct { const char *name; UNUM32 id; } kIoCtls[] = {
+            { "PDU_IOCTL_RESET",                       PDU_IOCTL_RESET },
+            { "PDU_IOCTL_CLEAR_TX_QUEUE",              PDU_IOCTL_CLEAR_TX_QUEUE },
+            { "PDU_IOCTL_SUSPEND_TX_QUEUE",            PDU_IOCTL_SUSPEND_TX_QUEUE },
+            { "PDU_IOCTL_RESUME_TX_QUEUE",             PDU_IOCTL_RESUME_TX_QUEUE },
+            { "PDU_IOCTL_CLEAR_RX_QUEUE",              PDU_IOCTL_CLEAR_RX_QUEUE },
+            { "PDU_IOCTL_READ_VBATT",                  PDU_IOCTL_READ_VBATT },
+            { "PDU_IOCTL_SET_PROG_VOLTAGE",            PDU_IOCTL_SET_PROG_VOLTAGE },
+            { "PDU_IOCTL_READ_PROG_VOLTAGE",           PDU_IOCTL_READ_PROG_VOLTAGE },
+            { "PDU_IOCTL_GENERIC",                     PDU_IOCTL_GENERIC },
+            { "PDU_IOCTL_SET_BUFFER_SIZE",             PDU_IOCTL_SET_BUFFER_SIZE },
+            { "PDU_IOCTL_GET_CABLE_ID",                PDU_IOCTL_GET_CABLE_ID },
+            { "PDU_IOCTL_START_MSG_FILTER",            PDU_IOCTL_START_MSG_FILTER },
+            { "PDU_IOCTL_STOP_MSG_FILTER",             PDU_IOCTL_STOP_MSG_FILTER },
+            { "PDU_IOCTL_CLEAR_MSG_FILTER",            PDU_IOCTL_CLEAR_MSG_FILTER },
+            { "PDU_IOCTL_SET_EVENT_QUEUE_PROPERTIES",  PDU_IOCTL_SET_EVENT_QUEUE_PROPS },
+            { "PDU_IOCTL_SET_EVENT_QUEUE_PROPS",       PDU_IOCTL_SET_EVENT_QUEUE_PROPS },
+            { "PDU_IOCTL_SEND_BREAK",                  PDU_IOCTL_SEND_BREAK },
+            { "PDU_IOCTL_READ_IGNITION_SENSE_STATE",   PDU_IOCTL_READ_IGNITION_SENSE },
+            { "PDU_IOCTL_READ_IGNITION_SENSE",         PDU_IOCTL_READ_IGNITION_SENSE },
+            { "PDU_IOCTL_CLEAR_TX_PENDING",            PDU_IOCTL_CLEAR_TX_PENDING }
+        };
+        for (i = 0; i < sizeof(kIoCtls) / sizeof(kIoCtls[0]); i++) {
+            if (strcmp(pShortname, kIoCtls[i].name) == 0) {
+                return kIoCtls[i].id;
+            }
+        }
+        return PDU_ID_UNDEF;
+    }
+
+    case PDU_OBJT_COMPARAM:
+        for (i = 0; i < NUM_COMPARAM_DEFS; i++) {
+            if (strcmp(pShortname, g_ComParamDefs[i].ShortName) == 0 ||
+                (g_ComParamDefs[i].AltShortName && strcmp(pShortname, g_ComParamDefs[i].AltShortName) == 0)) {
+                return g_ComParamDefs[i].ComParamId;
+            }
+        }
+        return PDU_ID_UNDEF;
+
+    default:
+        return PDU_ID_UNDEF;
+    }
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUGetObjectId(
+    UNUM32  pduObjectType,
+    CHAR8  *pShortname,
+    UNUM32 *pPduObjectId)
+{
+    EnterCriticalSection(&g.GlobalLock);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pShortname || !pPduObjectId) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (pduObjectType < PDU_OBJT_PROTOCOL || pduObjectType > PDU_OBJT_RESOURCE) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+
+    *pPduObjectId = LookupMdfObjectId(pduObjectType, pShortname);
+    LOG1("PDUGetObjectId: type=0x%04X name=%s -> id=0x%08X", pduObjectType, pShortname, *pPduObjectId);
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUGetObjectIds(
+    UNUM32       pduObjectType,
+    UNUM32       NumItems,
+    const CHAR8 **ppShortNames,
+    UNUM32      **ppIds)
+{
+    UNUM32 i;
+    EnterCriticalSection(&g.GlobalLock);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (NumItems > 0 && (!ppShortNames || !ppIds)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    for (i = 0; i < NumItems; i++) {
+        if (ppShortNames[i] && ppIds[i]) {
+            *(ppIds[i]) = LookupMdfObjectId(pduObjectType, ppShortNames[i]);
+        }
+    }
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
+
+/* =========================================================================
+ * 9.4.25 PDUGetResourceIds, 9.4.8 PDUGetResourceStatus, 9.4.26 PDUGetConflictingResources
+ * ========================================================================= */
+static int MatchRscData(const MDF_RESOURCE_DEF *r, const PDU_RSC_DATA *q)
+{
+    UNUM32 p;
+    if (!r || !q) return 0;
+    if (q->BusTypeId != PDU_ID_UNDEF && q->BusTypeId != 0 && q->BusTypeId != r->BusTypeId) {
+        return 0;
+    }
+    if (q->ProtocolId != PDU_ID_UNDEF && q->ProtocolId != 0 && q->ProtocolId != r->ProtocolId) {
+        return 0;
+    }
+    if (q->NumPinData > 0 && q->pDLCPinData) {
+        /* Resource 395/1005/1027 only routes DLC Pin 2 (PLUS = 7) */
+        if (q->NumPinData > 1) return 0;
+        for (p = 0; p < q->NumPinData; p++) {
+            if (q->pDLCPinData[p].DLCPinNumber != r->DLCPinNumber) return 0;
+            if (q->pDLCPinData[p].DLCPinTypeId != PDU_ID_UNDEF &&
+                q->pDLCPinData[p].DLCPinTypeId != 0 &&
+                q->pDLCPinData[p].DLCPinTypeId != r->DLCPinTypeId) {
+                return 0;
             }
         }
     }
-	Cll_SyncURID(c);
+    return 1;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUGetResourceIds(
+    UNUM32           hMod,
+    PDU_RSC_DATA    *pResourceIdData,
+    PDU_RSC_ID_ITEM **pResourceIdList)
+{
+    UNUM32 matchedIds[NUM_RESOURCES];
+    UNUM32 matchCount = 0;
+    PDU_RSC_ID_ITEM *item;
+    size_t i;
+
+    LOG1("PDUGetResourceIds: hMod=0x%08X pRscData=%p ppList=%p", hMod, pResourceIdData, pResourceIdList);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pResourceIdData || !pResourceIdList) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (hMod != PDU_HANDLE_UNDEF && (g.NumModules == 0 || hMod != g.ModuleHandle)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+
+    if (g.NumModules > 0) {
+        for (i = 0; i < NUM_RESOURCES; i++) {
+            if (MatchRscData(&g_Resources[i], pResourceIdData)) {
+                matchedIds[matchCount++] = g_Resources[i].ResourceId;
+            }
+        }
+    }
+
+    item = (PDU_RSC_ID_ITEM *)calloc(1, sizeof(PDU_RSC_ID_ITEM));
+    if (!item) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
+    item->ItemType = PDU_IT_RSC_ID;
+
+    if (matchCount > 0) {
+        PDU_RSC_ID_ITEM_DATA *entry = (PDU_RSC_ID_ITEM_DATA *)calloc(1, sizeof(PDU_RSC_ID_ITEM_DATA));
+        UNUM32 *idArr = (UNUM32 *)calloc(matchCount, sizeof(UNUM32));
+        if (!entry || !idArr) {
+            if (entry) free(entry);
+            if (idArr) free(idArr);
+            free(item);
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_FCT_FAILED;
+        }
+        memcpy(idArr, matchedIds, matchCount * sizeof(UNUM32));
+        entry->hMod = g.ModuleHandle;
+        entry->NumIds = matchCount;
+        entry->pResourceIdArray = idArr;
+        item->NumModules = 1;
+        item->pResourceIdDataArray = entry;
+    } else {
+        item->NumModules = 0;
+        item->pResourceIdDataArray = NULL;
+    }
+
+    *pResourceIdList = item;
+    LOG1("PDUGetResourceIds: matched %u VPW resources", matchCount);
+    LeaveCriticalSection(&g.GlobalLock);
     return PDU_STATUS_NOERROR;
-
-fail:
-	FreeWorkingURID(c->pWorkingURID);
-	c->pWorkingURID = NULL;
-	return PDU_ERR_FCT_FAILED;
 }
 
-#if 0
-/* =========================================================================
-* PDUSendReceive � minimal working implementation
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUSendReceive(
-	T_PDU_UINT32 hMod,
-	T_PDU_UINT32 hConn,
-	T_PDU_UINT32 hCoP,
-	PDU_DATA_ITEM *pTxData,
-	T_PDU_UINT32 NumExpResp,
-	PDU_EXP_RESP_DATA *pExpResp,
-	T_PDU_UINT32 *pNumResp,
-	PDU_RESULT_DATA **ppRespList)
+PDU_API T_PDU_ERROR PDU_CALL PDUGetResourceStatus(PDU_RSC_STATUS_ITEM *pResourceStatus)
 {
-	logmsg("PDUSendReceive: ENTER hConn=%u hCoP=%u NumExpResp=%u",
-		hConn, hCoP, NumExpResp);
+    UNUM32 i;
+    int cIdx;
 
-	UNUSED(hMod);
-	UNUSED(pExpResp);   /* full OEM behavior later */
-	UNUSED(hCoP);
+    EnterCriticalSection(&g.GlobalLock);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pResourceStatus || pResourceStatus->ItemType != PDU_IT_RSC_STATUS ||
+        (pResourceStatus->NumEntries > 0 && !pResourceStatus->pResourceStatusData)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
 
-	if (!g.Constructed)
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    for (i = 0; i < pResourceStatus->NumEntries; i++) {
+        PDU_RSC_STATUS_DATA *d = &pResourceStatus->pResourceStatusData[i];
+        int validRsc = 0;
+        int inUse = 0;
+        size_t r;
 
-	PDU_CONN_STATE *c = GetConn(hConn);
-	if (!c)
-		return PDU_ERR_MODULE_NOT_CONNECTED;
+        if (g.NumModules == 0 || d->hMod != g.ModuleHandle) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        if (g.ModuleStatus != PDU_MODST_READY) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_MODULE_NOT_CONNECTED;
+        }
 
-	if (!pTxData || !pTxData->pData)
-		return PDU_ERR_INVALID_PARAMETERS;
+        for (r = 0; r < NUM_RESOURCES; r++) {
+            if (g_Resources[r].ResourceId == d->ResourceId) {
+                validRsc = 1;
+                break;
+            }
+        }
+        if (!validRsc) {
+            d->ResourceStatus = PDU_RSCST_NOT_AVAIL;
+            continue;
+        }
 
-	/* ------------------------------------------------------------
-	* 1. Decode TX PDU_DATA_ITEM as IO_BYTEARRAY
-	* ------------------------------------------------------------ */
-	if (pTxData->ItemType != PDU_IT_IO_BYTEARRAY)
-		return PDU_ERR_INVALID_PARAMETERS;
+        for (cIdx = 0; cIdx < MAX_CONNECTIONS; cIdx++) {
+            if (g.Connections[cIdx].InUse) {
+                inUse = 1;
+                break;
+            }
+        }
+        d->ResourceStatus = inUse ? PDU_RSCST_AVAIL_IN_USE : PDU_RSCST_AVAIL_NOT_IN_USE;
+        if (g.LockedParamCLL != 0) d->ResourceStatus |= PDU_RSCST_LOCKED_PARAM;
+        if (g.LockedTxCLL != 0) d->ResourceStatus |= PDU_RSCST_LOCKED_TX;
+    }
 
-	PDU_IO_BYTEARRAY_DATA *txBa = (PDU_IO_BYTEARRAY_DATA*)pTxData->pData;
-	if (!txBa || !txBa->pData || txBa->DataSize == 0)
-		return PDU_ERR_INVALID_PARAMETERS;
-
-	/* ------------------------------------------------------------
-	* 2. Build J2534 TX frame
-	* ------------------------------------------------------------ */
-	PASSTHRU_MSG tx;
-	memset(&tx, 0, sizeof(tx));
-
-	tx.ProtocolID = J2534_J1850VPW;
-	tx.DataSize = (unsigned long)txBa->DataSize;
-
-	if (tx.DataSize > sizeof(tx.Data))
-		tx.DataSize = sizeof(tx.Data);
-
-	memcpy(tx.Data, txBa->pData, tx.DataSize);
-
-	{
-		unsigned long numTx = 1;
-		long ret = g.pfWriteMsgs(c->J2534ChannelID, &tx, &numTx, 50);
-
-		if (ret != J2534_STATUS_NOERROR) {
-			logmsg("PDUSendReceive: pfWriteMsgs failed ret=%ld", ret);
-			return PDU_ERR_FCT_FAILED;
-		}
-	}
-
-	/* ------------------------------------------------------------
-	* 3. Wait for responses
-	* ------------------------------------------------------------ */
-	DWORD start = GetTickCount();
-	DWORD timeout = 200;   /* minimal VPW P2 timeout */
-
-	PDU_RESULT_DATA *results = NULL;
-	T_PDU_UINT32     count = 0;
-
-	while (GetTickCount() - start < timeout) {
-
-		PASSTHRU_MSG rx;
-		memset(&rx, 0, sizeof(rx));
-
-		{
-			unsigned long n = 1;
-			long r = g.pfReadMsgs(c->J2534ChannelID, &rx, &n, 50);
-			if (r != J2534_STATUS_NOERROR || n == 0) {
-				Sleep(2);
-				continue;
-			}
-		}
-
-		/* Drop echoes */
-		if (rx.RxStatus & TX_MSG_TYPE)
-			continue;
-
-		/* Build PDU_RESULT_DATA */
-		PDU_RESULT_DATA *res = (PDU_RESULT_DATA*)calloc(1, sizeof(PDU_RESULT_DATA));
-		if (!res) {
-			Sleep(2);
-			continue;
-		}
-
-		res->NumDataBytes = rx.DataSize;
-		if (rx.DataSize > 0) {
-			res->pDataBytes = (T_PDU_UINT8*)calloc(1, rx.DataSize);
-			if (!res->pDataBytes) {
-				free(res);
-				Sleep(2);
-				continue;
-			}
-			memcpy(res->pDataBytes, rx.Data, rx.DataSize);
-		}
-
-		/* AcceptanceId (target) */
-		if (rx.DataSize >= 2)
-			res->AcceptanceId = rx.Data[1];
-
-		/* UniqueRespIdentifier (source) */
-		if (rx.DataSize >= 3)
-			res->UniqueRespIdentifier = rx.Data[2];
-
-		/* Apply URID + filter gating */
-		if (!Cll_ResultAllowed(c, res)) {
-			if (res->pDataBytes) free(res->pDataBytes);
-			free(res);
-			Sleep(2);
-			continue;
-		}
-
-		/* Append to result list */
-		{
-			PDU_RESULT_DATA *tmp =
-				(PDU_RESULT_DATA*)realloc(results, (count + 1) * sizeof(PDU_RESULT_DATA));
-			if (!tmp) {
-				if (res->pDataBytes) free(res->pDataBytes);
-				free(res);
-				Sleep(2);
-				continue;
-			}
-
-			results = tmp;
-			memcpy(&results[count], res, sizeof(PDU_RESULT_DATA));
-			count++;
-
-			free(res); /* shallow free; data already copied */
-		}
-
-		Sleep(2);
-	}
-
-	/* ------------------------------------------------------------
-	* 4. Return results
-	* ------------------------------------------------------------ */
-	if (pNumResp)
-		*pNumResp = count;
-
-	if (ppRespList)
-		*ppRespList = results;
-
-	logmsg("PDUSendReceive: EXIT with %u responses", count);
-	return PDU_STATUS_NOERROR;
-}
-#endif
-
-/* =========================================================================
-* PDUGetEventItems � drain entire queue into linked list
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetEventItems(void)
-{
-	return PDU_STATUS_NOERROR;
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
 }
 
-
-/* =========================================================================
-* PDURegisterEventCallback
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDURegisterEventCallback(
-	T_PDU_UINT32 hMod,
-	T_PDU_UINT32 hCLL,
-	T_PDU_CALLBACK cb
-)
+PDU_API T_PDU_ERROR PDU_CALL PDUGetConflictingResources(
+    UNUM32                  resourceId,
+    PDU_MODULE_ITEM        *pInputModuleList,
+    PDU_RSC_CONFLICT_ITEM **pOutputConflictList)
 {
-	logmsg("PDURegisterEventCallback: hMod=%u hCLL=%u cb=%p",
-		hMod, hCLL, cb);
+    PDU_RSC_CONFLICT_ITEM *out;
+    UNUSED(resourceId);
+    UNUSED(pInputModuleList);
 
-	g.EventCallback = cb;
+    EnterCriticalSection(&g.GlobalLock);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pOutputConflictList) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
 
-	return PDU_STATUS_NOERROR;
-}
+    out = (PDU_RSC_CONFLICT_ITEM *)calloc(1, sizeof(PDU_RSC_CONFLICT_ITEM));
+    if (!out) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
+    out->ItemType = PDU_IT_RSC_CONFLICT;
+    out->NumEntries = 0;
+    out->pRscConflictData = NULL;
 
-
-/* =========================================================================
-* PDUIoCtl � maps PDU IoCtl IDs 1-18 to J2534 ioctl calls
-* ====================================================================== */
-T_PDU_UINT32 PDU_CALL PDUIoCtl(
-	T_PDU_UINT32  hMod,
-	T_PDU_UINT32  hConn,
-	T_PDU_UINT32  IoCtlCommandId,
-	PDU_DATA_ITEM *pInputData,
-	PDU_DATA_ITEM **ppOutputData)
-{
-	logmsg("PDUIoCtl: ENTER hMod=%u hConn=%u IoCtl=%u pIn=%p ppOut=%p",
-		hMod, hConn, IoCtlCommandId, pInputData, ppOutputData);
-
-	if (pInputData) {
-		PDU_ITEM *item = (PDU_ITEM*)pInputData;
-		logmsg("PDUIoCtl: pInputData->ItemType=0x%04lX", item->ItemType);
-	}
-
-	if (IoCtlCommandId == PDU_ID_UNDEF && hConn == PDU_HANDLE_UNDEF) {
-		return PDU_ERR_INVALID_PARAMETERS;
-	}
-
-	UNUSED(hMod);
-
-	if (!g.Constructed)
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-
-	if (ppOutputData) *ppOutputData = NULL;
-
-	PDU_CONN_STATE *c = GetConn(hConn);
-	unsigned long chanID =
-		(c && c->J2534ChannelID != (unsigned long)-1) ? c->J2534ChannelID : 0;
-
-	struct { unsigned long Parameter; long Value; } sLong = { 0 };
-
-	switch (IoCtlCommandId) {
-	case PDU_IOCTL_RESET:
-		if (!chanID) return PDU_ERR_MODULE_NOT_CONNECTED;
-		g.pfIoctl(chanID, IOCTL_CLEAR_TX_BUFFER, NULL, NULL);
-		g.pfIoctl(chanID, IOCTL_CLEAR_RX_BUFFER, NULL, NULL);
-		return PDU_STATUS_NOERROR;
-
-	case PDU_IOCTL_CLEAR_TX_QUEUE:
-	case PDU_IOCTL_CLEAR_TX_PENDING:
-		if (!chanID) return PDU_ERR_MODULE_NOT_CONNECTED;
-		g.pfIoctl(chanID, IOCTL_CLEAR_TX_BUFFER, NULL, NULL);
-		return PDU_STATUS_NOERROR;
-
-	case PDU_IOCTL_CLEAR_RX_QUEUE:
-		if (!chanID) return PDU_ERR_MODULE_NOT_CONNECTED;
-		g.pfIoctl(chanID, IOCTL_CLEAR_RX_BUFFER, NULL, NULL);
-		return PDU_STATUS_NOERROR;
-
-	case PDU_IOCTL_CLEAR_MSG_FILTER:
-		if (c) {
-			if (c->pActiveFilters) {
-				if (c->pActiveFilters->pFilterData)
-					free(c->pActiveFilters->pFilterData);
-				free(c->pActiveFilters);
-				c->pActiveFilters = NULL;
-			}
-			c->FilterActive = 0;
-			c->FilterOverrideByIoCtl = 1;
-			logmsg("PDUIoCtl: CLEAR_MSG_FILTER - software filters disabled");
-		}
-		return PDU_STATUS_NOERROR;
-
-	case PDU_IOCTL_SUSPEND_TX_QUEUE:
-	case PDU_IOCTL_RESUME_TX_QUEUE:
-		return PDU_STATUS_NOERROR;
-
-
-	case PDU_IOCTL_READ_VBATT:
-	{
-		g.pfIoctl(g.J2534DeviceID, IOCTL_READ_VBATT, NULL, &sLong);
-		logmsg("PDUIoCtl: READ_VBATT returned %ld mV", sLong.Value);
-
-		if (ppOutputData) {
-			PDU_DATA_ITEM *item = (PDU_DATA_ITEM*)calloc(1, sizeof(PDU_DATA_ITEM));
-			T_PDU_UINT32  *v    = (T_PDU_UINT32*)malloc(sizeof(T_PDU_UINT32));
-
-			if (!item || !v) {
-				if(item) free(item);
-				if(v) free(v);
-				return PDU_ERR_FCT_FAILED;
-			}
-
-			*v = (T_PDU_UINT32)sLong.Value;
-			item->ItemType = PDU_IT_IO_UNUM32;
-			item->pData = v;
-
-			*ppOutputData = item;
-		}
-		return PDU_STATUS_NOERROR;
-	}
-
-
-	case PDU_IOCTL_READ_PROG_VOLTAGE:
-	{
-		g.pfIoctl(g.J2534DeviceID, IOCTL_READ_PROG_VOLTAGE, NULL, &sLong);
-
-		if (ppOutputData) {
-			PDU_DATA_ITEM *item = (PDU_DATA_ITEM*)calloc(1, sizeof(PDU_DATA_ITEM));
-			T_PDU_UINT32  *v    = (T_PDU_UINT32*)malloc(sizeof(T_PDU_UINT32));
-
-			if (!item || !v) {
-				if(item) free(item);
-				if(v) free(v);
-				return PDU_ERR_FCT_FAILED;
-			}
-
-			*v = (T_PDU_UINT32)sLong.Value;
-			item->ItemType = PDU_IT_IO_UNUM32;
-			item->pData = v;
-
-			*ppOutputData = item;
-		}
-		return PDU_STATUS_NOERROR;
-	}
-
-
-	case PDU_IOCTL_SET_PROG_VOLTAGE:
-	{
-		if (pInputData && pInputData->pData) {
-			long val = 0;
-			if (pInputData->ItemType == PDU_IT_IO_UNUM32)
-				val = *(T_PDU_UINT32*)pInputData->pData;
-			else if (pInputData->ItemType == PDU_IT_IO_BYTEARRAY) {
-				PDU_IO_BYTEARRAY_DATA *ba = (PDU_IO_BYTEARRAY_DATA*)pInputData->pData;
-				if (ba->pData && ba->DataSize >= sizeof(long))
-					memcpy(&val, ba->pData, sizeof(long));
-			}
-			sLong.Value = val;
-			g.pfIoctl(g.J2534DeviceID, IOCTL_SET_CONFIG, &sLong, NULL);
-		}
-		return PDU_STATUS_NOERROR;
-	}
-
-
-	case PDU_IOCTL_READ_IGNITION_SENSE:
-	{
-		logmsg("PDUIoCtl: READ_IGNITION_SENSE returning 1 (ON)");
-		if (ppOutputData) {
-			PDU_DATA_ITEM *item = (PDU_DATA_ITEM*)calloc(1, sizeof(PDU_DATA_ITEM));
-			T_PDU_UINT32  *v    = (T_PDU_UINT32*)malloc(sizeof(T_PDU_UINT32));
-
-			if (!item || !v) {
-				if(item) free(item);
-				if(v) free(v);
-				return PDU_ERR_FCT_FAILED;
-			}
-
-			*v = 1; /* Ignition ON */
-			item->ItemType = PDU_IT_IO_UNUM32;
-			item->pData = v;
-
-			*ppOutputData = item;
-		}
-		return PDU_STATUS_NOERROR;
-	}
-
-
-	case PDU_IOCTL_GET_CABLE_ID:
-	{
-		if (ppOutputData) {
-			PDU_DATA_ITEM *item = (PDU_DATA_ITEM*)calloc(1, sizeof(PDU_DATA_ITEM));
-			T_PDU_UINT32  *v    = (T_PDU_UINT32*)malloc(sizeof(T_PDU_UINT32));
-
-			if (!item || !v) {
-				if(item) free(item);
-				if(v) free(v);
-				return PDU_ERR_FCT_FAILED;
-			}
-
-			*v = (T_PDU_UINT32)g.J2534DeviceID;
-			item->ItemType = PDU_IT_IO_UNUM32;
-			item->pData = v;
-
-			*ppOutputData = item;
-		}
-		return PDU_STATUS_NOERROR;
-	}
-
-
-	case PDU_IOCTL_START_MSG_FILTER:
-	{
-		if (!pInputData || pInputData->ItemType != PDU_IT_IO_FILTER || !pInputData->pData)
-			return PDU_ERR_INVALID_PARAMETERS;
-
-		PDU_IO_FILTER_LIST *list = (PDU_IO_FILTER_LIST*)pInputData->pData;
-		if (!list || !list->NumFilterEntries || !list->pFilterData)
-			return PDU_ERR_INVALID_PARAMETERS;
-
-		if (c) {
-			// Free old filters
-			if (c->pActiveFilters) {
-				if (c->pActiveFilters->pFilterData)
-					free(c->pActiveFilters->pFilterData);
-				free(c->pActiveFilters);
-			}
-
-			// Deep copy new filters
-			c->pActiveFilters = calloc(1, sizeof(PDU_IO_FILTER_LIST));
-			if (c->pActiveFilters) {
-				c->pActiveFilters->NumFilterEntries = list->NumFilterEntries;
-				c->pActiveFilters->pFilterData = calloc(list->NumFilterEntries, sizeof(PDU_IO_FILTER_DATA));
-				if (c->pActiveFilters->pFilterData) {
-					memcpy(c->pActiveFilters->pFilterData, list->pFilterData,
-						list->NumFilterEntries * sizeof(PDU_IO_FILTER_DATA));
-				}
-				c->FilterActive = 1;
-				c->FilterOverrideByIoCtl = 0;
-			}
-			logmsg("PDUIoCtl: START_MSG_FILTER stored %u filters", list->NumFilterEntries);
-			RebuildJ2534Filters(c); // sync hardware
-		}
-		return PDU_STATUS_NOERROR;
-	}
-
-	case PDU_IOCTL_STOP_MSG_FILTER:
-		logmsg("PDUIoCtl: STOP_MSG_FILTER ignored (software filtering)");
-		if (c) c->FilterOverrideByIoCtl = 1;
-		return PDU_STATUS_NOERROR;
-
-	case PDU_IOCTL_SET_BUFFER_SIZE:
-	case PDU_IOCTL_SET_EVENT_QUEUE_PROPS:
-	case PDU_IOCTL_SEND_BREAK:
-
-	case PDU_IOCTL_GENERIC:
-		return PDU_STATUS_NOERROR;
-
-	case 0xFFFFFFFE:
-		if (pInputData) {
-			unsigned char *raw = (unsigned char*)pInputData;
-			logmsg("PDUIoCtl: raw bytes: %02X %02X %02X %02X  %02X %02X %02X %02X  %02X %02X %02X %02X  %02X %02X %02X %02X",
-				raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-				raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
-		}
-		return PDU_STATUS_NOERROR;
-
-
-	default:
-		logmsg("PDUIoCtl: unknown IoCtlCommandId=0x%08X, returning NOERROR", IoCtlCommandId);
-		return PDU_STATUS_NOERROR;
-	}
+    *pOutputConflictList = out;
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
 }
 
 /* =========================================================================
-* PDUGetLastError
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetLastError(T_PDU_UINT32  hMod, T_PDU_UINT32  hConn,
-	T_PDU_UINT32 *pErrCode, T_PDU_UINT32 *pErrEvtCount,
-	T_PDU_UINT32 *pErrDestHandle, T_PDU_UINT32 param6)
+ * 9.4.9 PDUCreateComLogicalLink, 9.4.10 PDUDestroyComLogicalLink,
+ * 9.4.11 PDUConnect, 9.4.12 PDUDisconnect, 9.4.13/14 Lock/Unlock
+ * ========================================================================= */
+PDU_API T_PDU_ERROR PDU_CALL PDUCreateComLogicalLink(
+    UNUM32         hMod,
+    PDU_RSC_DATA  *pRscData,
+    UNUM32         resourceId,
+    void          *pCllTag,
+    UNUM32        *phCLL,
+    PDU_FLAG_DATA *pCllCreateFlag)
 {
-	logmsg("PDUGetLastError: ENTER hMod=%u hConn=%u", hMod, hConn);
-	UNUSED(param6);
+    const MDF_RESOURCE_DEF *matchedRsc = NULL;
+    PDU_CONN_STATE *c = NULL;
+    size_t r;
+    int slot = -1;
+    int i;
 
-	if (pErrCode)       *pErrCode = PDU_STATUS_NOERROR;
-	if (pErrEvtCount)   *pErrEvtCount = 0;
-	if (pErrDestHandle) *pErrDestHandle = PDU_HANDLE_UNDEF;
+    LOG1("PDUCreateComLogicalLink: hMod=0x%08X rscId=0x%08X pRscData=%p pTag=%p",
+        hMod, resourceId, pRscData, pCllTag);
+    EnterCriticalSection(&g.GlobalLock);
 
-	if (hConn == PDU_HANDLE_UNDEF || hConn == 0xFFFFFFFF) {
-		if (pErrCode) *pErrCode = g.LastError;
-	}
-	else {
-		PDU_CONN_STATE *c = GetConn(hConn);
-		if (c) {
-			if (pErrCode) *pErrCode = c->LastError;
-		}
-	}
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!phCLL) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
 
-	logmsg("PDUGetLastError: EXIT code=0x%08X", pErrCode ? *pErrCode : 0);
-	return PDU_STATUS_NOERROR;
+    /* 9.4.9.4: Specific resource vs Unknown resource lookup */
+    if (resourceId != PDU_ID_UNDEF) {
+        for (r = 0; r < NUM_RESOURCES; r++) {
+            if (g_Resources[r].ResourceId == resourceId) {
+                matchedRsc = &g_Resources[r];
+                break;
+            }
+        }
+    } else if (pRscData) {
+        for (r = 0; r < NUM_RESOURCES; r++) {
+            if (MatchRscData(&g_Resources[r], pRscData)) {
+                matchedRsc = &g_Resources[r];
+                break;
+            }
+        }
+    } else {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+
+    if (!matchedRsc) {
+        LOG1("PDUCreateComLogicalLink: Rejected unsupported resource (rscId=0x%08X bus=0x%08X proto=0x%08X)",
+            resourceId, pRscData ? pRscData->BusTypeId : 0, pRscData ? pRscData->ProtocolId : 0);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MUX_RSC_NOT_SUPPORTED;
+    }
+
+    /* Allocate a fresh 1-based CLL slot (NEVER alias an existing CLL!) */
+    for (i = 0; i < MAX_CONNECTIONS; i++) {
+        if (!g.Connections[i].InUse) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_RESOURCE_BUSY;
+    }
+
+    c = &g.Connections[slot];
+    memset(c, 0, sizeof(PDU_CONN_STATE));
+    c->InUse = 1;
+    c->hCLL = (UNUM32)(slot + 1);
+    c->hMod = hMod;
+    c->ResourceId = matchedRsc->ResourceId;
+    c->ProtocolId = matchedRsc->ProtocolId;
+    c->BusTypeId = matchedRsc->BusTypeId;
+    c->pCllTag = pCllTag;
+    c->CllState = PDU_CLLST_OFFLINE;
+    c->LastErrorCode = PDU_ERR_EVT_NOERROR;
+    c->LastErrorCoP = PDU_HANDLE_UNDEF;
+
+    /* Table D.6 CllCreateFlag + Bosch/GM MDI byte 1 extension (Ghidra FUN_10014c50 line 17042) */
+    if (pCllCreateFlag && pCllCreateFlag->NumFlagBytes >= 1 && pCllCreateFlag->pFlagData) {
+        c->RawMode = (pCllCreateFlag->pFlagData[0] & 0x80) != 0;
+        c->ChecksumMode = (pCllCreateFlag->pFlagData[0] & 0x40) != 0;
+        if (pCllCreateFlag->NumFlagBytes >= 2 && pCllCreateFlag->pFlagData[1] != 0) {
+            c->SuppressExecuting = 1;
+        }
+    }
+
+    evq_init(&c->EvtQ);
+    CpBuffer_InitDefaults(&c->WorkingCP, c->ProtocolId);
+    CpBuffer_InitDefaults(&c->ActiveCP, c->ProtocolId);
+
+    c->pWorkingURID = CreateDefaultURIDTemplate();
+    c->URIDSetByApp = 0;
+    Cll_SyncURID(c);
+
+    /* 9.4.13.3(a): If another CLL holds a TX queue lock, new CLL starts suspended */
+    if (g.LockedTxCLL != 0 && g.LockedTxCLL != c->hCLL) {
+        c->TxQueueSuspended = 1;
+    }
+
+    *phCLL = c->hCLL;
+    LOG1("PDUCreateComLogicalLink: EXIT OK hCLL=%u rsc=%u proto=%u RawMode=%d Checksum=%d SuppressExec=%d",
+        c->hCLL, c->ResourceId, c->ProtocolId, c->RawMode, c->ChecksumMode, c->SuppressExecuting);
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
 }
 
+PDU_API T_PDU_ERROR PDU_CALL PDUDestroyComLogicalLink(UNUM32 hMod, UNUM32 hCLL)
+{
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c;
+
+    LOG1("PDUDestroyComLogicalLink: hMod=0x%08X hCLL=%u", hMod, hCLL);
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+
+    DestroyCllSlot(c, &cbs);
+    LeaveCriticalSection(&g.GlobalLock);
+
+    cb_batch_fire(&cbs);
+    LOG1("PDUDestroyComLogicalLink: EXIT OK hCLL=%u", hCLL);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUConnect(UNUM32 hMod, UNUM32 hCLL)
+{
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c;
+    T_PDU_ERROR err;
+
+    LOG1("PDUConnect: ENTER hMod=0x%08X hCLL=%u", hMod, hCLL);
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (c->CllState != PDU_CLLST_OFFLINE) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_CLL_CONNECTED;
+    }
+
+    /* 9.4.11.2(b/c): Move Working ComParams & Working URID into Active buffers */
+    PromoteWorkingComParams(c, &cbs);
+    Cll_SyncURID(c);
+
+    /* 9.4.11.2(d/e): Physically connect to J1850 VPW bus and install filter */
+    err = AcquireVpwPhysicalChannel();
+    if (err != PDU_STATUS_NOERROR) {
+        LeaveCriticalSection(&g.GlobalLock);
+        cb_batch_fire(&cbs);
+        return err;
+    }
+
+    /* 9.4.11.2(f): Transition to PDU_CLLST_ONLINE and push status event + fire callback */
+    c->CllState = PDU_CLLST_ONLINE;
+    PushCllStatusEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_CLLST_ONLINE, &cbs);
+
+    LeaveCriticalSection(&g.GlobalLock);
+    cb_batch_fire(&cbs);
+    LOG1("PDUConnect: EXIT OK hCLL=%u -> ONLINE", hCLL);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUDisconnect(UNUM32 hMod, UNUM32 hCLL)
+{
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c;
+
+    LOG1("PDUDisconnect: ENTER hMod=0x%08X hCLL=%u", hMod, hCLL);
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (c->CllState == PDU_CLLST_OFFLINE) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_CLL_NOT_CONNECTED;
+    }
+
+    /* 9.4.12.2(b/c/d/e): Cancel CoPs, preserve ComParams & filters, auto-unlock, disconnect physical */
+    CancelAllCoPs(c, 1, &cbs);
+    AutoUnlockResourceForCll(c, &cbs);
+    c->CllState = PDU_CLLST_OFFLINE;
+    ReleaseVpwPhysicalChannel();
+
+    PushCllStatusEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_CLLST_OFFLINE, &cbs);
+
+    LeaveCriticalSection(&g.GlobalLock);
+    cb_batch_fire(&cbs);
+    LOG1("PDUDisconnect: EXIT OK hCLL=%u -> OFFLINE", hCLL);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDULockResource(UNUM32 hMod, UNUM32 hCLL, UNUM32 LockMask)
+{
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c;
+    int i;
+
+    LOG1("PDULockResource: hMod=%u hCLL=%u mask=0x%08X", hMod, hCLL, LockMask);
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if ((LockMask & ~PDU_LOCK_MASK_VALID) != 0 || LockMask == 0) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (((LockMask & PDU_LOCK_COMP_PARAM) && g.LockedParamCLL != 0 && g.LockedParamCLL != hCLL) ||
+        ((LockMask & PDU_LOCK_TX_QUEUE) && g.LockedTxCLL != 0 && g.LockedTxCLL != hCLL)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_RSC_LOCKED;
+    }
+
+    if (LockMask & PDU_LOCK_COMP_PARAM) g.LockedParamCLL = hCLL;
+    if (LockMask & PDU_LOCK_TX_QUEUE) g.LockedTxCLL = hCLL;
+    c->LockMaskHeld |= LockMask;
+
+    for (i = 0; i < MAX_CONNECTIONS; i++) {
+        PDU_CONN_STATE *other = &g.Connections[i];
+        if (other->InUse && other->hCLL != hCLL) {
+            PushCllInfoEvent(other, PDU_INFO_RSC_LOCK_CHG, LockMask, &cbs);
+        }
+    }
+
+    LeaveCriticalSection(&g.GlobalLock);
+    cb_batch_fire(&cbs);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUUnlockResource(UNUM32 hMod, UNUM32 hCLL, UNUM32 LockMask)
+{
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c;
+    int i;
+
+    LOG1("PDUUnlockResource: hMod=%u hCLL=%u mask=0x%08X", hMod, hCLL, LockMask);
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if ((LockMask & ~PDU_LOCK_MASK_VALID) != 0 || LockMask == 0) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (((LockMask & PDU_LOCK_COMP_PARAM) && g.LockedParamCLL != 0 && g.LockedParamCLL != hCLL) ||
+        ((LockMask & PDU_LOCK_TX_QUEUE) && g.LockedTxCLL != 0 && g.LockedTxCLL != hCLL)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_RSC_LOCKED_BY_OTHER_CLL;
+    }
+    if (((LockMask & PDU_LOCK_COMP_PARAM) && g.LockedParamCLL == 0) ||
+        ((LockMask & PDU_LOCK_TX_QUEUE) && g.LockedTxCLL == 0)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_RSC_NOT_LOCKED;
+    }
+
+    if (LockMask & PDU_LOCK_COMP_PARAM) g.LockedParamCLL = 0;
+    if (LockMask & PDU_LOCK_TX_QUEUE) g.LockedTxCLL = 0;
+    c->LockMaskHeld &= ~LockMask;
+
+    for (i = 0; i < MAX_CONNECTIONS; i++) {
+        PDU_CONN_STATE *other = &g.Connections[i];
+        if (other->InUse && other->hCLL != hCLL) {
+            PushCllInfoEvent(other, PDU_INFO_RSC_LOCK_CHG, 0, &cbs);
+        }
+    }
+    if (g.hWorkerWakeEvent) SetEvent(g.hWorkerWakeEvent);
+
+    LeaveCriticalSection(&g.GlobalLock);
+    cb_batch_fire(&cbs);
+    return PDU_STATUS_NOERROR;
+}
 
 /* =========================================================================
-* PDUGetTimestamp
-* ====================================================================== */
-T_PDU_ERROR PDUGetTimestamp(T_PDU_UINT32 hMod, T_PDU_UINT32 *pTimestamp)
+ * 9.4.15 PDUGetComParam & 9.4.16 PDUSetComParam
+ * ========================================================================= */
+PDU_API T_PDU_ERROR PDU_CALL PDUGetComParam(
+    UNUM32           hMod,
+    UNUM32           hCLL,
+    UNUM32           ParamId,
+    PDU_PARAM_ITEM **pParamItem)
 {
-	if (!pTimestamp)
-		return PDU_ERR_INVALID_PARAMETERS;
+    PDU_CONN_STATE *c;
+    const MDF_COMPARAM_DEF *def;
+    PDU_PARAM_ITEM *src;
+    PDU_PARAM_ITEM *out;
 
-	LARGE_INTEGER pc;
-	QueryPerformanceCounter(&pc);
-	*pTimestamp = (T_PDU_UINT32)pc.LowPart;
-	return PDU_STATUS_NOERROR;
+    EnterCriticalSection(&g.GlobalLock);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pParamItem || ParamId == 0 || ParamId == PDU_ID_UNDEF) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+
+    def = FindComParamDef(ParamId);
+    if (!def) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    /* 9.4.15.5 Table 23 & 9.4.27.1 NOTE: PDU_PC_UNIQUE_ID cannot be read via PDUGetComParam */
+    if (def->ParamClass == PDU_PC_UNIQUE_ID) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_COMPARAM_NOT_SUPPORTED;
+    }
+
+    src = CpBuffer_Find(&c->WorkingCP, ParamId);
+    if (!src) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_COMPARAM_NOT_SUPPORTED;
+    }
+
+    out = (PDU_PARAM_ITEM *)calloc(1, sizeof(PDU_PARAM_ITEM));
+    if (!out || !DeepCopyParam(out, src)) {
+        if (out) free(out);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
+
+    *pParamItem = out;
+    LOG1("PDUGetComParam: hCLL=%u ParamId=%u (%s)", hCLL, ParamId, def->ShortName);
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUSetComParam(
+    UNUM32          hMod,
+    UNUM32          hCLL,
+    PDU_PARAM_ITEM *pParamItem)
+{
+    PDU_CONN_STATE *c;
+    const MDF_COMPARAM_DEF *def;
+    PDU_PARAM_ITEM *dst;
+    PDU_PARAM_ITEM tmp;
+
+    EnterCriticalSection(&g.GlobalLock);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pParamItem || !pParamItem->pComParamData || pParamItem->ItemType != PDU_IT_PARAM) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+
+    def = FindComParamDef(pParamItem->ComParamId);
+    if (!def) {
+        LOG1("PDUSetComParam: unsupported ParamId=%u", pParamItem->ComParamId);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_COMPARAM_NOT_SUPPORTED;
+    }
+    /* 9.4.27.1 NOTE: PDU_PC_UNIQUE_ID ComParams are exclusive to UniqueRespIdTable */
+    if (def->ParamClass == PDU_PC_UNIQUE_ID) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_COMPARAM_NOT_SUPPORTED;
+    }
+    if (def->ParamClass == PDU_PC_BUSTYPE && g.LockedParamCLL != 0 && g.LockedParamCLL != hCLL) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_COMPARAM_LOCKED;
+    }
+
+    dst = CpBuffer_Find(&c->WorkingCP, pParamItem->ComParamId);
+    if (!dst) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_COMPARAM_NOT_SUPPORTED;
+    }
+
+    memset(&tmp, 0, sizeof(tmp));
+    if (!DeepCopyParam(&tmp, pParamItem)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
+    tmp.ComParamClass = def->ParamClass;
+
+    FreeParamData(dst);
+    *dst = tmp;
+
+    LOG1("PDUSetComParam: hCLL=%u ParamId=%u (%s) Val=%u",
+        hCLL, def->ComParamId, def->ShortName, ReadParamU32(dst, 0));
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
 }
 
 /* =========================================================================
-* PDUGetStatus
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetStatus(T_PDU_UINT32 hMod,
-	T_PDU_UINT32 hConn,
-	T_PDU_UINT32 hCoPrimitive,
-	T_PDU_UINT32 *pStatus,
-	T_PDU_UINT32 param5,
-	T_PDU_UINT32 param6)
-{
-	logmsg("PDUGetStatus: CALLED hMod=%lu hConn=%lu hCoPrimitive=%lu",
-		hMod, hConn, hCoPrimitive);
-
-	UNUSED(hMod); UNUSED(param5); UNUSED(param6);
-
-	if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	if (!pStatus) return PDU_ERR_INVALID_PARAMETERS;
-
-	if (hCoPrimitive == PDU_HANDLE_UNDEF || hCoPrimitive == 0xFFFFFFFF || hCoPrimitive == 0) {
-		PDU_CONN_STATE *c = GetConn(hConn);
-		if (c) {
-			*pStatus = PDU_CLLST_COMM_STARTED;
-		}
-		else {
-			*pStatus = PDU_CLLST_OFFLINE;
-		}
-	}
-	else {
-		PDU_CONN_STATE *c = GetConn(hConn);
-		if (c && c->LastCoPrimHandle == hCoPrimitive) {
-			if (c->PrimitiveActive) {
-				if (GetTickCount() - c->LastCoPrimTime > 250) {
-					logmsg("PDUGetStatus: primitive %lu timeout, forcing FINISHED", hCoPrimitive);
-					c->PrimitiveActive = 0;
-					*pStatus = PDU_COPST_FINISHED;
-				}
-				else {
-					*pStatus = PDU_COPST_EXECUTING;
-				}
-			}
-			else {
-				*pStatus = PDU_COPST_FINISHED;
-			}
-		}
-		else {
-			*pStatus = PDU_COPST_FINISHED;
-		}
-	}
-
-	logmsg("PDUGetStatus: EXIT status=0x%04X", *pStatus);
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* PDUDestroyItem / PDUDestroyItems  free memory returned to Tech2Win
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUDestroyItem(PDU_ITEM *p)
-{
-	logmsg("PDUDestroyItem: ENTER p=%p ItemType=%lu", p, p ? p->ItemType : 0);
-	if (!p) return PDU_STATUS_NOERROR;
-	if (p == (PDU_ITEM*)&g_EmptyEvent) return PDU_STATUS_NOERROR;
-
-	if (p->ItemType == PDU_IT_RESULT) {
-		PDU_EVENT_ITEM *ev = (PDU_EVENT_ITEM*)p;
-		PDU_RESULT_DATA *r = (PDU_RESULT_DATA*)ev->pData;
-		if (r) {
-			if (r->pDataBytes) free(r->pDataBytes);
-			if (r->TimestampFlags.pFlagData) free(r->TimestampFlags.pFlagData);
-			free(r);
-		}
-		free(p);
-	}
-	else if (p->ItemType == PDU_IT_STATUS) {
-		PDU_EVENT_ITEM *ev = (PDU_EVENT_ITEM*)p;
-		if (ev->pData) free(ev->pData);
-		free(p);
-	}
-	else if (p->ItemType == PDU_IT_IO_UNUM32) {
-		PDU_DATA_ITEM *di = (PDU_DATA_ITEM*)p;
-		if (di->pData) free(di->pData);
-		free(p);
-	}
-	else if (p->ItemType == PDU_IT_MODULE_ID) {
-		PDU_MODULE_ITEM *mi = (PDU_MODULE_ITEM*)p;
-		if (mi->pModuleData) free(mi->pModuleData);
-		free(p);
-	}
-	else if (p->ItemType == PDU_IT_RSC_ID) {
-		PDU_RSC_ID_ITEM *ri = (PDU_RSC_ID_ITEM*)p;
-		if (ri->pResourceIdData) {
-			for (UNUM32 i = 0; i < ri->NumEntries; i++) {
-				if (ri->pResourceIdData[i].pResourceIdArray) {
-					free(ri->pResourceIdData[i].pResourceIdArray);
-				}
-			}
-			free(ri->pResourceIdData);
-		}
-		free(p);
-	}
-	else if (p->ItemType == PDU_IT_UNIQUE_RESP_ID_TABLE) {
-		PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl = (PDU_UNIQUE_RESP_ID_TABLE_ITEM*)p;
-		if (tbl->pUniqueData) {
-			for (UNUM32 i = 0; i < tbl->NumEntries; i++) {
-				if (tbl->pUniqueData[i].pParams) {
-					for (UNUM32 p = 0; p < tbl->pUniqueData[i].NumParamItems; p++) {
-						free(tbl->pUniqueData[i].pParams[p].pComParamData);
-					}
-					free(tbl->pUniqueData[i].pParams);
-				}
-			}
-			free(tbl->pUniqueData);
-		}
-		free(p);
-	}
-
-	return PDU_STATUS_NOERROR;
-}
-
-/* =========================================================================
-* Remaining stubs
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetObjectIds(
-	T_PDU_UINT32    ObjectType,
-	T_PDU_UINT32    NumItems,
-	const char    **ppShortNames,
-	T_PDU_UINT32  **ppIds)
-{
-	logmsg("PDUGetObjectIds: CALLED ObjectType=0x%04X NumItems=%u", ObjectType, NumItems);
-
-	if (!g.Constructed)
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-
-	if (!ppShortNames || !ppIds)
-		return PDU_ERR_INVALID_PARAMETERS;
-
-	for (T_PDU_UINT32 i = 0; i < NumItems; i++) {
-		const char *name = ppShortNames[i];
-		T_PDU_UINT32 *pId = ppIds[i];
-
-		if (!name || !pId) continue;
-
-		*pId = PDU_ID_UNDEF;
-
-		switch (ObjectType) {
-		case PDU_OBJT_PROTOCOL:
-			if (strstr(name, "J2190")) { *pId = PROTO_ID_J2190_J1850VPW;    break; }
-			if (strstr(name, "15031")) { *pId = PROTO_ID_ISO15031_J1850VPW; break; }
-			if (strstr(name, "OBD")) { *pId = PROTO_ID_ISOOB_J1850;       break; }
-			break;
-		case PDU_OBJT_BUSTYPE:
-			if (strcmp(name, "SAE_J1850_VPW") == 0) { *pId = BUSTYPE_J1850_VPW; }
-			break;
-		case PDU_OBJT_RESOURCE:
-			for (int r = 0; r < NUM_RESOURCES; r++)
-				if (strcmp(name, g_Resources[r].ShortName) == 0)
-				{
-					*pId = g_Resources[r].ResourceId; break;
-				}
-			break;
-		case PDU_OBJT_IO_CTRL:
-		case PDU_OBJT_COMPARAM:
-		case PDU_OBJT_PINTYPE:
-			break;
-		}
-
-		logmsg("PDUGetObjectIds:  [%u] %s -> %u", i, name, *pId);
-	}
-
-	return PDU_STATUS_NOERROR;
-}
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetResourceStatus(void)
-{
-	return PDU_STATUS_NOERROR;
-}
-
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetConflictingResources(void)
-{
-	return PDU_STATUS_NOERROR;
-}
-
-
-PDU_API T_PDU_UINT32 PDU_CALL PDULockResource(T_PDU_UINT32 hMod, T_PDU_UINT32 hConn, T_PDU_UINT32 mask)
-{
-	logmsg("PDULockResource: CALLED");
-	UNUSED(hMod); UNUSED(hConn); UNUSED(mask); return PDU_STATUS_NOERROR;
-}
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUUnlockResource(T_PDU_UINT32 hMod, T_PDU_UINT32 hConn, T_PDU_UINT32 mask)
-{
-	logmsg("PDUUnlockResource: CALLED");
-	UNUSED(hMod); UNUSED(hConn); UNUSED(mask); return PDU_STATUS_NOERROR;
-}
-
+ * 9.4.27 PDUGetUniqueRespIdTable & 9.4.28 PDUSetUniqueRespIdTable
+ * ========================================================================= */
 PDU_API T_PDU_ERROR PDU_CALL PDUGetUniqueRespIdTable(
-	UNUM32 hMod, UNUM32 hCLL,
-	PDU_UNIQUE_RESP_ID_TABLE_ITEM **pUniqueRespIdTable)
+    UNUM32                          hMod,
+    UNUM32                          hCLL,
+    PDU_UNIQUE_RESP_ID_TABLE_ITEM **pUniqueRespIdTable)
 {
-	UNUSED(hMod);
-	logmsg("PDUGetUniqueRespIdTable: CALLED hCLL=%u", hCLL);
+    PDU_CONN_STATE *c;
+    PDU_UNIQUE_RESP_ID_TABLE_ITEM *out;
 
-	if (!g.Constructed)
-		return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	if (!pUniqueRespIdTable)
-		return PDU_ERR_INVALID_PARAMETERS;
+    LOG1("PDUGetUniqueRespIdTable: hMod=%u hCLL=%u", hMod, hCLL);
+    EnterCriticalSection(&g.GlobalLock);
 
-	PDU_CONN_STATE *c = GetConn(hCLL);
-	if (!c)
-		return PDU_ERR_INVALID_HANDLE;
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pUniqueRespIdTable) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
 
-	/* Allocate table container */
-	PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl =
-		(PDU_UNIQUE_RESP_ID_TABLE_ITEM*)calloc(1, sizeof(*tbl));
-	if (!tbl) return PDU_ERR_FCT_FAILED;
+    if (!c->pWorkingURID) {
+        c->pWorkingURID = CreateDefaultURIDTemplate();
+    }
+    out = CloneURIDTableItem(c->pWorkingURID);
+    if (!out) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
 
-	/* Allocate 1 entry (template) */
-	PDU_ECU_UNIQUE_RESP_DATA *entry =
-		(PDU_ECU_UNIQUE_RESP_DATA*)calloc(1, sizeof(*entry));
-	if (!entry) { free(tbl); return PDU_ERR_FCT_FAILED; }
-
-	/* Allocate 6 params for the template: full J1850 VPW addressing set */
-	PDU_PARAM_ITEM *params = (PDU_PARAM_ITEM*)calloc(6, sizeof(PDU_PARAM_ITEM));
-	if (!params) { free(entry); free(tbl); return PDU_ERR_FCT_FAILED; }
-
-	tbl->ItemType = PDU_IT_UNIQUE_RESP_ID_TABLE;
-	tbl->NumEntries = 1;
-	tbl->pUniqueData = entry;
-
-	entry->UniqueRespIdentifier = PDU_ID_UNDEF;
-	entry->NumParamItems = 6;
-	entry->pParams = params;
-
-	/* Defaults from MDI2.mdi for SAE_J1850_VPW protocol */
-
-	// Param 0: CP_EcuRespSourceAddress = 0x10 (default ECU source)
-	params[0].ItemType = PDU_IT_PARAM;
-	params[0].ComParamId = CP_EcuRespSourceAddress;
-	params[0].ComParamDataType = PDU_PT_UNUM32;
-	params[0].ComParamClass = PDU_PC_UNIQUE_ID;
-	params[0].pComParamData = calloc(1, 4);
-	if (params[0].pComParamData) *(UNUM32*)params[0].pComParamData = 0x10;
-
-	// Param 1: CP_FuncRespFormatPriorityType = 0x48 (functional response header)
-	params[1].ItemType = PDU_IT_PARAM;
-	params[1].ComParamId = CP_FuncRespFormatPriorityType;
-	params[1].ComParamDataType = PDU_PT_UNUM32;
-	params[1].ComParamClass = PDU_PC_UNIQUE_ID;
-	params[1].pComParamData = calloc(1, 4);
-	if (params[1].pComParamData) *(UNUM32*)params[1].pComParamData = 0x48;
-
-	// Param 2: CP_FuncRespTargetAddr = 0x6B (functional response target)
-	params[2].ItemType = PDU_IT_PARAM;
-	params[2].ComParamId = CP_FuncRespTargetAddr;
-	params[2].ComParamDataType = PDU_PT_UNUM32;
-	params[2].ComParamClass = PDU_PC_UNIQUE_ID;
-	params[2].pComParamData = calloc(1, 4);
-	if (params[2].pComParamData) *(UNUM32*)params[2].pComParamData = 0x6B;
-
-	// Param 3: CP_TesterSourceAddress = 0xF1
-	params[3].ItemType = PDU_IT_PARAM;
-	params[3].ComParamId = CP_TesterSourceAddress;
-	params[3].ComParamDataType = PDU_PT_UNUM32;
-	params[3].ComParamClass = PDU_PC_UNIQUE_ID;
-	params[3].pComParamData = calloc(1, 4);
-	if (params[3].pComParamData) *(UNUM32*)params[3].pComParamData = 0xF1;
-
-	// Param 4: CP_PhysRespFormatPriorityType = 0x48
-	params[4].ItemType = PDU_IT_PARAM;
-	params[4].ComParamId = CP_PhysRespFormatPriorityType;
-	params[4].ComParamDataType = PDU_PT_UNUM32;
-	params[4].ComParamClass = PDU_PC_UNIQUE_ID;
-	params[4].pComParamData = calloc(1, 4);
-	if (params[4].pComParamData) *(UNUM32*)params[4].pComParamData = 0x48;
-
-	// Param 5: CP_PhysReqTargetAddr = 0x10
-	params[5].ItemType = PDU_IT_PARAM;
-	params[5].ComParamId = CP_PhysReqTargetAddr;
-	params[5].ComParamDataType = PDU_PT_UNUM32;
-	params[5].ComParamClass = PDU_PC_UNIQUE_ID;
-	params[5].pComParamData = calloc(1, 4);
-	if (params[5].pComParamData) *(UNUM32*)params[5].pComParamData = 0x10;
-
-	*pUniqueRespIdTable = tbl;
-
-	logmsg("PDUGetUniqueRespIdTable: returned standard MDI template (3 params)");
-	return PDU_STATUS_NOERROR;
+    *pUniqueRespIdTable = out;
+    LOG1("PDUGetUniqueRespIdTable: EXIT OK NumEntries=%u", out->NumEntries);
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
 }
 
-
-PDU_API T_PDU_UINT32 PDU_CALL PDUDestroyItems(void)
+PDU_API T_PDU_ERROR PDU_CALL PDUSetUniqueRespIdTable(
+    UNUM32                         hMod,
+    UNUM32                         hCLL,
+    PDU_UNIQUE_RESP_ID_TABLE_ITEM *pUniqueRespIdTable)
 {
+    PDU_CONN_STATE *c;
+    PDU_UNIQUE_RESP_ID_TABLE_ITEM *copy;
+    UNUM32 i, p;
 
-	return PDU_STATUS_NOERROR;
-}
+    LOG1("PDUSetUniqueRespIdTable: hMod=%u hCLL=%u pTable=%p", hMod, hCLL, pUniqueRespIdTable);
+    EnterCriticalSection(&g.GlobalLock);
 
-/* =========================================================================
-* PDUGetDeviceIds
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUGetDeviceIds(
-	T_PDU_UINT32   hMod,
-	PDU_DEVICE_ITEM **pDeviceIdList)
-{
-	logmsg("PDUGetDeviceIds: ENTER hMod=%u", hMod);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pUniqueRespIdTable || pUniqueRespIdTable->ItemType != PDU_IT_UNIQUE_RESP_ID_TABLE ||
+        (pUniqueRespIdTable->NumEntries > 0 && !pUniqueRespIdTable->pUniqueData)) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
 
-	if (!pDeviceIdList) return PDU_ERR_INVALID_PARAMETERS;
+    /* 9.4.28.2(b) & Table 37: Verify all ComParams belong to PDU_PC_UNIQUE_ID */
+    for (i = 0; i < pUniqueRespIdTable->NumEntries; i++) {
+        PDU_ECU_UNIQUE_RESP_DATA *e = &pUniqueRespIdTable->pUniqueData[i];
+        if (e->NumParamItems > 0 && !e->pParams) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        for (p = 0; p < e->NumParamItems; p++) {
+            PDU_PARAM_ITEM *pi = &e->pParams[p];
+            if (!IsUridParamId(pi->ComParamId) ||
+                (pi->ComParamClass != PDU_PC_UNIQUE_ID && pi->ComParamClass != PDU_PC_COM)) {
+                LOG1("PDUSetUniqueRespIdTable: invalid ComParamId=%u class=%u",
+                    pi->ComParamId, pi->ComParamClass);
+                LeaveCriticalSection(&g.GlobalLock);
+                return PDU_ERR_COMPARAM_NOT_SUPPORTED;
+            }
+        }
+    }
 
-	PDU_DEVICE_ITEM *item = (PDU_DEVICE_ITEM*)calloc(1, sizeof(PDU_DEVICE_ITEM));
-	if (!item) return PDU_ERR_FAILED;
+    /* 9.4.28.2(c) & 9.4.28.2.1: Store in Working buffer ONLY (promoted on PDUConnect / UPDATEPARAM) */
+    copy = CloneURIDTableItem(pUniqueRespIdTable);
+    if (!copy) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
 
-	PDU_DEVICE_DATA *devs = (PDU_DEVICE_DATA*)calloc(1, sizeof(PDU_DEVICE_DATA));
-	if (!devs) { free(item); return PDU_ERR_FAILED; }
+    if (c->pWorkingURID) {
+        FreeURIDTableItem(c->pWorkingURID);
+    }
+    c->pWorkingURID = copy;
+    c->URIDSetByApp = 1;
 
-	item->ItemType = (T_PDU_IT)0x1800;
-	item->NumEntries = 1;
-	item->pDeviceData = devs;
-
-	devs[0].hMod = 1;
-	devs[0].hDev = 0; // Match MDI log (ID=0)
-	devs[0].DeviceStatus = PDU_DEVST_AVAIL;
-
-	*pDeviceIdList = item;
-	logmsg("PDUGetDeviceIds: EXIT OK (1 device, id=0)");
-	return PDU_STATUS_NOERROR;
+    LOG1("PDUSetUniqueRespIdTable: Stored %u entries into Working buffer", copy->NumEntries);
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_STATUS_NOERROR;
 }
 
 /* =========================================================================
-* PDUOpenDevice
-* ====================================================================== */
-PDU_API T_PDU_UINT32 PDU_CALL PDUOpenDevice(T_PDU_UINT32 hMod, T_PDU_UINT32 hDev, T_PDU_UINT32 *phDev)
+ * 9.4.17 PDUStartComPrimitive & 9.4.18 PDUCancelComPrimitive
+ * ========================================================================= */
+PDU_API T_PDU_ERROR PDU_CALL PDUStartComPrimitive(
+    UNUM32             hMod,
+    UNUM32             hCLL,
+    UNUM32             CoPType,
+    UNUM32             CoPDataSize,
+    UNUM8             *pCoPData,
+    PDU_COP_CTRL_DATA *pCopCtrlData,
+    void              *pCoPTag,
+    UNUM32            *phCoP)
 {
-	logmsg("PDUOpenDevice: CALLED hMod=%u hDev=%u", hMod, hDev);
-	if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
-	if (!phDev) return PDU_ERR_INVALID_PARAMETERS;
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c;
+    COP_SLOT *cop = NULL;
+    UNUM32 hNewCoP;
+    int i;
 
-	if (hDev != 0) return PDU_ERR_INVALID_HANDLE;
+    LOG1("PDUStartComPrimitive: hMod=%u hCLL=%u Type=0x%04X Size=%u pCtrl=%p pTag=%p",
+        hMod, hCLL, CoPType, CoPDataSize, pCopCtrlData, pCoPTag);
 
-	*phDev = 0;
-	return PDU_STATUS_NOERROR;
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!phCoP) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (CoPDataSize > 0 && !pCoPData) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (CoPType < PDU_COPT_STARTCOMM || CoPType > PDU_COPT_RESTORE_PARAM) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if ((CoPType == PDU_COPT_SENDRECV || CoPType == PDU_COPT_DELAY) && !pCopCtrlData) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (c->CllState == PDU_CLLST_OFFLINE) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_CLL_NOT_CONNECTED;
+    }
+
+    /* Check resource lock if transmitting */
+    if (pCopCtrlData && pCopCtrlData->NumSendCycles != 0 &&
+        g.LockedTxCLL != 0 && g.LockedTxCLL != hCLL) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_RSC_LOCKED_BY_OTHER_CLL;
+    }
+
+    /* Find a free CoP slot on this CLL */
+    for (i = 0; i < MAX_COPS_PER_CLL; i++) {
+        if (!c->CoPs[i].InUse) {
+            cop = &c->CoPs[i];
+            break;
+        }
+    }
+    if (!cop) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_TX_QUEUE_FULL;
+    }
+
+    memset(cop, 0, sizeof(COP_SLOT));
+    hNewCoP = g.NextCoPHandle++;
+    if (g.NextCoPHandle == 0 || g.NextCoPHandle >= PDU_ID_UNDEF) {
+        g.NextCoPHandle = 1;
+    }
+
+    cop->InUse = 1;
+    cop->hCoP = hNewCoP;
+    cop->CoPType = CoPType;
+    cop->State = PDU_COPST_IDLE;
+    cop->pCoPTag = pCoPTag;
+
+    if (CoPDataSize > 0 && pCoPData) {
+        cop->pCoPData = (UNUM8 *)calloc(1, CoPDataSize);
+        if (!cop->pCoPData) {
+            FreeCoPSlot(cop);
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_FCT_FAILED;
+        }
+        memcpy(cop->pCoPData, pCoPData, CoPDataSize);
+        cop->CoPDataSize = CoPDataSize;
+    }
+
+    if (pCopCtrlData && CoPType != PDU_COPT_UPDATEPARAM && CoPType != PDU_COPT_RESTORE_PARAM) {
+        UNUM32 e;
+        cop->TimeMs = pCopCtrlData->Time;
+        cop->NumSendCycles = pCopCtrlData->NumSendCycles;
+        cop->NumReceiveCycles = pCopCtrlData->NumReceiveCycles;
+        cop->TempParamUpdate = pCopCtrlData->TempParamUpdate;
+
+        if (pCopCtrlData->TxFlag.NumFlagBytes > 0 && pCopCtrlData->TxFlag.pFlagData) {
+            UNUM32 nfb = (pCopCtrlData->TxFlag.NumFlagBytes > 4) ? 4 : pCopCtrlData->TxFlag.NumFlagBytes;
+            memcpy(cop->TxFlagBytes, pCopCtrlData->TxFlag.pFlagData, nfb);
+            /* Table D.4: Byte 0 Bit 5 (0x20) = ENABLE_EXTRA_INFO */
+            cop->EnableExtraInfo = (cop->TxFlagBytes[0] & 0x20) != 0;
+        }
+
+        if (pCopCtrlData->NumPossibleExpectedResponses > 0 && pCopCtrlData->pExpectedResponseArray) {
+            cop->NumExpResp = pCopCtrlData->NumPossibleExpectedResponses;
+            cop->pExpResp = (PDU_EXP_RESP_DATA *)calloc(cop->NumExpResp, sizeof(PDU_EXP_RESP_DATA));
+            if (!cop->pExpResp) {
+                FreeCoPSlot(cop);
+                LeaveCriticalSection(&g.GlobalLock);
+                return PDU_ERR_FCT_FAILED;
+            }
+            for (e = 0; e < cop->NumExpResp; e++) {
+                const PDU_EXP_RESP_DATA *se = &pCopCtrlData->pExpectedResponseArray[e];
+                PDU_EXP_RESP_DATA *de = &cop->pExpResp[e];
+                de->ResponseType = se->ResponseType;
+                de->AcceptanceId = se->AcceptanceId;
+                de->NumMaskPatternBytes = se->NumMaskPatternBytes;
+                if (se->NumMaskPatternBytes > 0 && se->pMaskData && se->pPatternData) {
+                    de->pMaskData = (UNUM8 *)calloc(1, se->NumMaskPatternBytes);
+                    de->pPatternData = (UNUM8 *)calloc(1, se->NumMaskPatternBytes);
+                    if (!de->pMaskData || !de->pPatternData) {
+                        FreeCoPSlot(cop);
+                        LeaveCriticalSection(&g.GlobalLock);
+                        return PDU_ERR_FCT_FAILED;
+                    }
+                    memcpy(de->pMaskData, se->pMaskData, se->NumMaskPatternBytes);
+                    memcpy(de->pPatternData, se->pPatternData, se->NumMaskPatternBytes);
+                }
+                de->NumUniqueRespIds = se->NumUniqueRespIds;
+                if (se->NumUniqueRespIds > 0 && se->pUniqueRespIds) {
+                    de->pUniqueRespIds = (UNUM32 *)calloc(se->NumUniqueRespIds, sizeof(UNUM32));
+                    if (!de->pUniqueRespIds) {
+                        FreeCoPSlot(cop);
+                        LeaveCriticalSection(&g.GlobalLock);
+                        return PDU_ERR_FCT_FAILED;
+                    }
+                    memcpy(de->pUniqueRespIds, se->pUniqueRespIds, se->NumUniqueRespIds * sizeof(UNUM32));
+                }
+            }
+        }
+    }
+
+    /*
+     * 9.4.15.8 & 11.1.4.17 TempParamUpdate handling (Table 24 Step 7 & 7.1):
+     * - Attach Working (excluding physical/TP) if TempParamUpdate != 0, else attach Active.
+     * - If TempParamUpdate != 0, immediately restore Working from Active before returning!
+     */
+    BuildCpSnapshot(&cop->Snap, &c->WorkingCP, &c->ActiveCP, cop->TempParamUpdate != 0);
+    if (cop->TempParamUpdate != 0) {
+        CpBuffer_Copy(&c->WorkingCP, &c->ActiveCP, 1);
+    }
+
+    *phCoP = hNewCoP;
+    LOG1("PDUStartComPrimitive: Queued hCoP=%u Type=0x%04X Send=%d Recv=%d ExpResp=%u",
+        hNewCoP, CoPType, cop->NumSendCycles, cop->NumReceiveCycles, cop->NumExpResp);
+
+    /* Immediately step CLL primitives so synchronous/immediate transitions & SendOnly finish without latency */
+    StepCllPrimitives(c, GetTimestampUs64(), &cbs);
+    if (g.hWorkerWakeEvent) SetEvent(g.hWorkerWakeEvent);
+
+    LeaveCriticalSection(&g.GlobalLock);
+    cb_batch_fire(&cbs);
+    return PDU_STATUS_NOERROR;
 }
 
-
-// --- VCI STUBS ---------------------------------------------------------
-
-// If you don't have T_PDU_UINT32 typedef'd, this is what Bosch uses:
-typedef unsigned long VCI_UINT32;
-
-// If T_PDU_UINT32 already exists, just use that instead of VCI_UINT32 below.
-
-PDU_API T_PDU_UINT32 PDU_CALL VCIAPIDestruct(void)
+PDU_API T_PDU_ERROR PDU_CALL PDUCancelComPrimitive(UNUM32 hMod, UNUM32 hCLL, UNUM32 hCoP)
 {
-	logmsg("VCIAPIDestruct: STUB");
-	return 0;
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c;
+    T_PDU_STATUS finState = 0;
+    int i;
+
+    LOG1("PDUCancelComPrimitive: hMod=%u hCLL=%u hCoP=%u", hMod, hCLL, hCoP);
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (c->CllState == PDU_CLLST_OFFLINE) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_CLL_NOT_CONNECTED;
+    }
+
+    for (i = 0; i < MAX_COPS_PER_CLL; i++) {
+        COP_SLOT *cop = &c->CoPs[i];
+        if (cop->InUse && cop->hCoP == hCoP) {
+            RecordFinishedCoP(c, hCoP, PDU_COPST_CANCELLED);
+            PushCllStatusEvent(c, hCoP, cop->pCoPTag, PDU_COPST_CANCELLED, &cbs);
+            FreeCoPSlot(cop);
+            LeaveCriticalSection(&g.GlobalLock);
+            cb_batch_fire(&cbs);
+            LOG1("PDUCancelComPrimitive: Cancelled hCoP=%u", hCoP);
+            return PDU_STATUS_NOERROR;
+        }
+    }
+
+    /* 9.4.18.2(d): If already in PDU_COPST_FINISHED status, return NOERROR */
+    if (LookupFinishedCoP(c, hCoP, &finState) && finState == PDU_COPST_FINISHED) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+    }
+
+    LeaveCriticalSection(&g.GlobalLock);
+    return PDU_ERR_INVALID_HANDLE;
 }
 
-PDU_API T_PDU_UINT32 PDU_CALL VCIConnect(char *name, T_PDU_UINT32 *hVci)
+/* =========================================================================
+ * 9.4.21 PDURegisterEventCallback, 9.4.19 PDUGetEventItem, 9.4.20 PDUDestroyItem
+ * ========================================================================= */
+PDU_API T_PDU_ERROR PDU_CALL PDURegisterEventCallback(
+    UNUM32      hMod,
+    UNUM32      hCLL,
+    CALLBACKFNC EventCallbackFunction)
 {
-	logmsg("VCIConnect: STUB name=%s", name ? name : "(null)");
-	if (hVci) *hVci = 1;
-	return 0;
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c;
+
+    LOG1("PDURegisterEventCallback: hMod=0x%08X hCLL=0x%08X cb=%p",
+        hMod, hCLL, EventCallbackFunction);
+
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+
+    /* 9.4.21.4: If hMod == PDU_HANDLE_UNDEF, hCLL is ignored -> System callback */
+    if (hMod == PDU_HANDLE_UNDEF) {
+        g.SystemCallback = EventCallbackFunction;
+        if (EventCallbackFunction && !evq_is_empty(&g.SystemEvtQ)) {
+            cb_batch_add(&cbs, EventCallbackFunction, PDU_EVT_DATA_AVAILABLE,
+                PDU_HANDLE_UNDEF, PDU_HANDLE_UNDEF, NULL, g.pAPITag);
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+        cb_batch_fire(&cbs);
+        return PDU_STATUS_NOERROR;
+    }
+
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    /* Module callback */
+    if (hCLL == PDU_HANDLE_UNDEF) {
+        g.ModuleCallback = EventCallbackFunction;
+        if (EventCallbackFunction && !evq_is_empty(&g.ModuleEvtQ)) {
+            cb_batch_add(&cbs, EventCallbackFunction, PDU_EVT_DATA_AVAILABLE,
+                g.ModuleHandle, PDU_HANDLE_UNDEF, NULL, g.pAPITag);
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+        cb_batch_fire(&cbs);
+        return PDU_STATUS_NOERROR;
+    }
+
+    /* ComLogicalLink callback */
+    c = GetConn(hCLL);
+    if (!c) {
+        /* Tech2Win quirk (mdi2_shim.log line 1038): calls RegisterEventCallback(NULL) after DestroyCLL */
+        if (EventCallbackFunction == NULL) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_STATUS_NOERROR;
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+
+    /* 9.4.21.5 Table 30: Registering a new callback on a non-OFFLINE CLL returns PDU_ERR_CLL_CONNECTED */
+    if (EventCallbackFunction != NULL && c->CllState != PDU_CLLST_OFFLINE) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_CLL_CONNECTED;
+    }
+
+    c->EventCallback = EventCallbackFunction;
+    if (EventCallbackFunction && !evq_is_empty(&c->EvtQ)) {
+        cb_batch_add(&cbs, EventCallbackFunction, PDU_EVT_DATA_AVAILABLE,
+            c->hMod, c->hCLL, c->pCllTag, g.pAPITag);
+    }
+
+    LeaveCriticalSection(&g.GlobalLock);
+    cb_batch_fire(&cbs);
+    return PDU_STATUS_NOERROR;
 }
 
-PDU_API T_PDU_UINT32 PDU_CALL VCIConnectIP(char *addr, T_PDU_UINT32 *hVci)
+PDU_API T_PDU_ERROR PDU_CALL PDUGetEventItem(
+    UNUM32           hMod,
+    UNUM32           hCLL,
+    PDU_EVENT_ITEM **pEventItem)
 {
-	logmsg("VCIConnectIP: STUB addr=%s", addr ? addr : "(null)");
-	if (hVci) *hVci = 1;
-	return 0;
+    PDU_CONN_STATE *c;
+    PDU_EVENT_ITEM *ev = NULL;
+
+    EnterCriticalSection(&g.GlobalLock);
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pEventItem) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    *pEventItem = NULL;
+
+    /* 9.4.19.4: System event queue if hMod == PDU_HANDLE_UNDEF (hCLL ignored) */
+    if (hMod == PDU_HANDLE_UNDEF) {
+        ev = evq_pop(&g.SystemEvtQ);
+        LeaveCriticalSection(&g.GlobalLock);
+        if (!ev) return PDU_ERR_EVENT_QUEUE_EMPTY;
+        *pEventItem = ev;
+        return PDU_STATUS_NOERROR;
+    }
+
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    /* Module event queue */
+    if (hCLL == PDU_HANDLE_UNDEF) {
+        ev = evq_pop(&g.ModuleEvtQ);
+        LeaveCriticalSection(&g.GlobalLock);
+        if (!ev) return PDU_ERR_EVENT_QUEUE_EMPTY;
+        *pEventItem = ev;
+        LOG1("PDUGetEventItem: Module event type=0x%04X", ev->ItemType);
+        return PDU_STATUS_NOERROR;
+    }
+
+    /* CLL event queue */
+    c = GetConn(hCLL);
+    if (!c) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+
+    ev = evq_pop(&c->EvtQ);
+    LeaveCriticalSection(&g.GlobalLock);
+
+    if (!ev) {
+        return PDU_ERR_EVENT_QUEUE_EMPTY;
+    }
+
+    /* Preserve ev->pCoPTag from PDUStartComPrimitive! */
+    *pEventItem = ev;
+    LOG1("PDUGetEventItem: CLL=%u type=0x%04X hCop=0x%08X", hCLL, ev->ItemType, ev->hCop);
+    return PDU_STATUS_NOERROR;
 }
 
-PDU_API T_PDU_UINT32 PDU_CALL VCIDisconnect(T_PDU_UINT32 hVci)
+static int IsKnownItemType(T_PDU_IT t)
 {
-	logmsg("VCIDisconnect: STUB hVci=%u", hVci);
-	return 0;
+    switch (t) {
+    case PDU_IT_IO_UNUM32:
+    case PDU_IT_IO_PROG_VOLTAGE:
+    case PDU_IT_IO_BYTEARRAY:
+    case PDU_IT_IO_FILTER:
+    case PDU_IT_IO_EVENT_QUEUE_PROPERTY:
+    case PDU_IT_RSC_STATUS:
+    case PDU_IT_PARAM:
+    case PDU_IT_RESULT:
+    case PDU_IT_STATUS:
+    case PDU_IT_ERROR:
+    case PDU_IT_INFO:
+    case PDU_IT_RSC_ID:
+    case PDU_IT_RSC_CONFLICT:
+    case PDU_IT_MODULE_ID:
+    case PDU_IT_UNIQUE_RESP_ID_TABLE:
+    case PDU_IT_DEVICE_ID:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
-PDU_API T_PDU_UINT32 PDU_CALL VCIRegisterEventCallback(void *cb, void *ctx)
+static void DestroyItemInternal(PDU_ITEM *pItem)
 {
-	logmsg("VCIRegisterEventCallback: STUB cb=%p ctx=%p", cb, ctx);
-	return 0;
+    UNUM32 i;
+    if (!pItem) return;
+
+    switch (pItem->ItemType) {
+    case PDU_IT_IO_UNUM32:
+    case PDU_IT_IO_PROG_VOLTAGE:
+    case PDU_IT_IO_EVENT_QUEUE_PROPERTY: {
+        PDU_DATA_ITEM *di = (PDU_DATA_ITEM *)pItem;
+        if (di->pData) free(di->pData);
+        free(di);
+        break;
+    }
+    case PDU_IT_IO_BYTEARRAY: {
+        PDU_DATA_ITEM *di = (PDU_DATA_ITEM *)pItem;
+        if (di->pData) {
+            PDU_IO_BYTEARRAY_DATA *ba = (PDU_IO_BYTEARRAY_DATA *)di->pData;
+            if (ba->pData) free(ba->pData);
+            free(ba);
+        }
+        free(di);
+        break;
+    }
+    case PDU_IT_IO_FILTER: {
+        PDU_DATA_ITEM *di = (PDU_DATA_ITEM *)pItem;
+        if (di->pData) {
+            PDU_IO_FILTER_LIST *fl = (PDU_IO_FILTER_LIST *)di->pData;
+            if (fl->pFilterData) free(fl->pFilterData);
+            free(fl);
+        }
+        free(di);
+        break;
+    }
+    case PDU_IT_RSC_STATUS: {
+        PDU_RSC_STATUS_ITEM *rs = (PDU_RSC_STATUS_ITEM *)pItem;
+        if (rs->pResourceStatusData) free(rs->pResourceStatusData);
+        free(rs);
+        break;
+    }
+    case PDU_IT_PARAM: {
+        PDU_PARAM_ITEM *pi = (PDU_PARAM_ITEM *)pItem;
+        FreeParamData(pi);
+        free(pi);
+        break;
+    }
+    case PDU_IT_RESULT: {
+        PDU_EVENT_ITEM *ev = (PDU_EVENT_ITEM *)pItem;
+        PDU_RESULT_DATA *r = (PDU_RESULT_DATA *)ev->pData;
+        if (r) {
+            if (r->RxFlag.pFlagData) free(r->RxFlag.pFlagData);
+            if (r->TimestampFlags.pFlagData) free(r->TimestampFlags.pFlagData);
+            if (r->pExtraInfo) {
+                if (r->pExtraInfo->pHeaderBytes) free(r->pExtraInfo->pHeaderBytes);
+                if (r->pExtraInfo->pFooterBytes) free(r->pExtraInfo->pFooterBytes);
+                free(r->pExtraInfo);
+            }
+            if (r->pDataBytes) free(r->pDataBytes);
+            free(r);
+        }
+        free(ev);
+        break;
+    }
+    case PDU_IT_STATUS:
+    case PDU_IT_ERROR:
+    case PDU_IT_INFO: {
+        PDU_EVENT_ITEM *ev = (PDU_EVENT_ITEM *)pItem;
+        if (ev->pData) free(ev->pData);
+        free(ev);
+        break;
+    }
+    case PDU_IT_RSC_ID: {
+        PDU_RSC_ID_ITEM *ri = (PDU_RSC_ID_ITEM *)pItem;
+        if (ri->pResourceIdDataArray) {
+            for (i = 0; i < ri->NumModules; i++) {
+                if (ri->pResourceIdDataArray[i].pResourceIdArray) {
+                    free(ri->pResourceIdDataArray[i].pResourceIdArray);
+                }
+            }
+            free(ri->pResourceIdDataArray);
+        }
+        free(ri);
+        break;
+    }
+    case PDU_IT_RSC_CONFLICT: {
+        PDU_RSC_CONFLICT_ITEM *ci = (PDU_RSC_CONFLICT_ITEM *)pItem;
+        if (ci->pRscConflictData) free(ci->pRscConflictData);
+        free(ci);
+        break;
+    }
+    case PDU_IT_MODULE_ID: {
+        PDU_MODULE_ITEM *mi = (PDU_MODULE_ITEM *)pItem;
+        if (mi->pModuleData) {
+            for (i = 0; i < mi->NumEntries; i++) {
+                if (mi->pModuleData[i].pVendorModuleName) free(mi->pModuleData[i].pVendorModuleName);
+                if (mi->pModuleData[i].pVendorAdditionalInfo) free(mi->pModuleData[i].pVendorAdditionalInfo);
+            }
+            free(mi->pModuleData);
+        }
+        free(mi);
+        break;
+    }
+    case PDU_IT_UNIQUE_RESP_ID_TABLE:
+        FreeURIDTableItem((PDU_UNIQUE_RESP_ID_TABLE_ITEM *)pItem);
+        break;
+
+    case PDU_IT_DEVICE_ID: {
+        PDU_DEVICE_ITEM *di = (PDU_DEVICE_ITEM *)pItem;
+        if (di->pDeviceData) free(di->pDeviceData);
+        free(di);
+        break;
+    }
+    default:
+        free(pItem);
+        break;
+    }
 }
 
-PDU_API T_PDU_UINT32 PDU_CALL VCISetLogServer(char *addr, T_PDU_UINT32 port)
+PDU_API T_PDU_ERROR PDU_CALL PDUDestroyItem(PDU_ITEM *pItem)
 {
-	logmsg("VCISetLogServer: STUB addr=%s port=%u", addr ? addr : "(null)", port);
-	return 0;
+    if (!g.Constructed) {
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (!pItem || !IsKnownItemType(pItem->ItemType)) {
+        return PDU_ERR_INVALID_PARAMETERS;
+    }
+    DestroyItemInternal(pItem);
+    return PDU_STATUS_NOERROR;
 }
 
-PDU_API T_PDU_UINT32 PDU_CALL VCIStopLogging(void)
+/* =========================================================================
+ * 9.4.4 & 9.5.1 - 9.5.18 PDUIoCtl
+ * ========================================================================= */
+static T_PDU_ERROR AllocIoCtlU32Output(UNUM32 val, PDU_DATA_ITEM **pOutputData)
 {
-	logmsg("VCIStopLogging: STUB");
-	return 0;
+    PDU_DATA_ITEM *item;
+    UNUM32 *pv;
+    if (!pOutputData) return PDU_ERR_INVALID_PARAMETERS;
+
+    item = (PDU_DATA_ITEM *)calloc(1, sizeof(PDU_DATA_ITEM));
+    pv = (UNUM32 *)calloc(1, sizeof(UNUM32));
+    if (!item || !pv) {
+        if (item) free(item);
+        if (pv) free(pv);
+        return PDU_ERR_FCT_FAILED;
+    }
+    *pv = val;
+    item->ItemType = PDU_IT_IO_UNUM32;
+    item->pData = pv;
+    *pOutputData = item;
+    return PDU_STATUS_NOERROR;
 }
 
-PDU_API T_PDU_UINT32 PDU_CALL VCIGetLED(T_PDU_UINT32 hVci,
-	T_PDU_UINT32 led,
-	T_PDU_UINT32 *state)
+PDU_API T_PDU_ERROR PDU_CALL PDUIoCtl(
+    UNUM32          hMod,
+    UNUM32          hCLL,
+    UNUM32          IoCtlCommandId,
+    PDU_DATA_ITEM  *pInputData,
+    PDU_DATA_ITEM **pOutputData)
 {
-	logmsg("VCIGetLED: STUB hVci=%u led=%u", hVci, led);
-	if (state) *state = 0;
-	return 0;
+    CB_BATCH cbs;
+    PDU_CONN_STATE *c = NULL;
+    int i;
+
+    LOG1("PDUIoCtl: hMod=0x%08X hCLL=0x%08X cmd=%u pIn=%p ppOut=%p",
+        hMod, hCLL, IoCtlCommandId, pInputData, pOutputData);
+
+    cb_batch_init(&cbs);
+    EnterCriticalSection(&g.GlobalLock);
+
+    if (!g.Constructed) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    }
+    if (pOutputData) {
+        *pOutputData = NULL;
+    }
+    if (g.NumModules == 0 || hMod != g.ModuleHandle) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_INVALID_HANDLE;
+    }
+    if (g.ModuleStatus != PDU_MODST_READY) {
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_MODULE_NOT_CONNECTED;
+    }
+
+    switch (IoCtlCommandId) {
+    /* 9.5.2 PDU_IOCTL_RESET (Module target) */
+    case PDU_IOCTL_RESET:
+        for (i = 0; i < MAX_CONNECTIONS; i++) {
+            if (g.Connections[i].InUse) {
+                DestroyCllSlot(&g.Connections[i], NULL);
+            }
+        }
+        evq_clear(&g.ModuleEvtQ);
+        Timestamp_Reset();
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.7 PDU_IOCTL_READ_VBATT (Module target) */
+    case PDU_IOCTL_READ_VBATT: {
+        unsigned long vbatt = 12600UL;
+        long jr = -1;
+        T_PDU_ERROR err;
+
+        if (!pOutputData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        if (g.DeviceOpen && g.pfIoctl) {
+            jr = g.pfIoctl(g.J2534DeviceID, IOCTL_READ_VBATT, NULL, &vbatt);
+            if (jr != J2534_STATUS_NOERROR) {
+                /* Legacy SM2 fallback ID 12 */
+                jr = g.pfIoctl(g.J2534DeviceID, 12UL, NULL, &vbatt);
+            }
+            if (jr != J2534_STATUS_NOERROR || vbatt == 0) {
+                vbatt = 12600UL;
+            }
+        }
+        err = AllocIoCtlU32Output((UNUM32)vbatt, pOutputData);
+        LOG1("PDUIoCtl: READ_VBATT -> %lu mV", vbatt);
+        LeaveCriticalSection(&g.GlobalLock);
+        return err;
+    }
+
+    /* 9.5.8 PDU_IOCTL_SET_PROG_VOLTAGE */
+    case PDU_IOCTL_SET_PROG_VOLTAGE:
+        if (!pInputData || pInputData->ItemType != PDU_IT_IO_PROG_VOLTAGE || !pInputData->pData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.9 PDU_IOCTL_READ_PROG_VOLTAGE */
+    case PDU_IOCTL_READ_PROG_VOLTAGE: {
+        unsigned long pv = 0;
+        T_PDU_ERROR err;
+        if (!pOutputData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        if (g.DeviceOpen && g.pfIoctl) {
+            g.pfIoctl(g.J2534DeviceID, IOCTL_READ_PROG_VOLTAGE, NULL, &pv);
+        }
+        err = AllocIoCtlU32Output((UNUM32)pv, pOutputData);
+        LeaveCriticalSection(&g.GlobalLock);
+        return err;
+    }
+
+    /* 9.5.10 PDU_IOCTL_GENERIC */
+    case PDU_IOCTL_GENERIC:
+        if (!pInputData || pInputData->ItemType != PDU_IT_IO_BYTEARRAY || !pInputData->pData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.12 PDU_IOCTL_GET_CABLE_ID */
+    case PDU_IOCTL_GET_CABLE_ID: {
+        T_PDU_ERROR err;
+        if (!pOutputData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        err = AllocIoCtlU32Output(1UL, pOutputData);
+        LeaveCriticalSection(&g.GlobalLock);
+        return err;
+    }
+
+    /* 9.5.18 PDU_IOCTL_READ_IGNITION_SENSE_STATE */
+    case PDU_IOCTL_READ_IGNITION_SENSE: {
+        T_PDU_ERROR err;
+        if (!pOutputData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        err = AllocIoCtlU32Output(1UL, pOutputData);
+        LeaveCriticalSection(&g.GlobalLock);
+        return err;
+    }
+
+    /* 9.5.3 PDU_IOCTL_CLEAR_TX_QUEUE (Link target) */
+    case PDU_IOCTL_CLEAR_TX_QUEUE:
+    case PDU_IOCTL_CLEAR_TX_PENDING:
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        for (i = 0; i < MAX_COPS_PER_CLL; i++) {
+            if (c->CoPs[i].InUse && c->CoPs[i].NumSendCycles != 0) {
+                /* 9.5.3: Destroyed internally; subsequent calls with handle report INVALID_HANDLE */
+                FreeCoPSlot(&c->CoPs[i]);
+            }
+        }
+        if (g.VpwChannelOpen && g.pfIoctl) {
+            g.pfIoctl(g.VpwChannelID, IOCTL_CLEAR_TX_BUFFER, NULL, NULL);
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.4 PDU_IOCTL_SUSPEND_TX_QUEUE (Link target) */
+    case PDU_IOCTL_SUSPEND_TX_QUEUE:
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        c->TxQueueSuspended = 1;
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.5 PDU_IOCTL_RESUME_TX_QUEUE (Link target) */
+    case PDU_IOCTL_RESUME_TX_QUEUE:
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        c->TxQueueSuspended = 0;
+        StepCllPrimitives(c, GetTimestampUs64(), &cbs);
+        if (g.hWorkerWakeEvent) SetEvent(g.hWorkerWakeEvent);
+        LeaveCriticalSection(&g.GlobalLock);
+        cb_batch_fire(&cbs);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.6 PDU_IOCTL_CLEAR_RX_QUEUE (Link target — clears CLL EventQueue!) */
+    case PDU_IOCTL_CLEAR_RX_QUEUE:
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        evq_clear(&c->EvtQ);
+        if (g.VpwChannelOpen && g.pfIoctl && g.VpwOnlineCount <= 1) {
+            g.pfIoctl(g.VpwChannelID, IOCTL_CLEAR_RX_BUFFER, NULL, NULL);
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.11 PDU_IOCTL_SET_BUFFER_SIZE (Link target) */
+    case PDU_IOCTL_SET_BUFFER_SIZE:
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        if (!pInputData || pInputData->ItemType != PDU_IT_IO_UNUM32 || !pInputData->pData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        c->MaxRxBufferSize = *(UNUM32 *)pInputData->pData;
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.13 PDU_IOCTL_START_MSG_FILTER (Link target) */
+    case PDU_IOCTL_START_MSG_FILTER: {
+        PDU_IO_FILTER_LIST *inList;
+        UNUM32 fIdx;
+
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        if (!pInputData || pInputData->ItemType != PDU_IT_IO_FILTER || !pInputData->pData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        inList = (PDU_IO_FILTER_LIST *)pInputData->pData;
+        if (inList->NumFilterEntries == 0 || !inList->pFilterData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+
+        if (!c->pActiveFilters) {
+            c->pActiveFilters = (PDU_IO_FILTER_LIST *)calloc(1, sizeof(PDU_IO_FILTER_LIST));
+            if (!c->pActiveFilters) {
+                LeaveCriticalSection(&g.GlobalLock);
+                return PDU_ERR_FCT_FAILED;
+            }
+        }
+
+        /* Merge/replace by FilterNumber per 11.1.4.3.5 */
+        for (fIdx = 0; fIdx < inList->NumFilterEntries; fIdx++) {
+            const PDU_IO_FILTER_DATA *nf = &inList->pFilterData[fIdx];
+            int replaced = 0;
+            UNUM32 k;
+            for (k = 0; k < c->pActiveFilters->NumFilterEntries; k++) {
+                if (c->pActiveFilters->pFilterData[k].FilterNumber == nf->FilterNumber) {
+                    c->pActiveFilters->pFilterData[k] = *nf;
+                    replaced = 1;
+                    break;
+                }
+            }
+            if (!replaced) {
+                UNUM32 newCnt = c->pActiveFilters->NumFilterEntries + 1;
+                PDU_IO_FILTER_DATA *newArr = (PDU_IO_FILTER_DATA *)realloc(
+                    c->pActiveFilters->pFilterData, newCnt * sizeof(PDU_IO_FILTER_DATA));
+                if (!newArr) {
+                    LeaveCriticalSection(&g.GlobalLock);
+                    return PDU_ERR_FCT_FAILED;
+                }
+                newArr[newCnt - 1] = *nf;
+                c->pActiveFilters->pFilterData = newArr;
+                c->pActiveFilters->NumFilterEntries = newCnt;
+            }
+        }
+
+        c->FilterOverrideByIoCtl = 1;
+        EnsureHardwarePassAllFilter();
+        LOG1("PDUIoCtl: START_MSG_FILTER hCLL=%u activeCount=%u", hCLL, c->pActiveFilters->NumFilterEntries);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+    }
+
+    /* 9.5.14 PDU_IOCTL_STOP_MSG_FILTER (Link target) */
+    case PDU_IOCTL_STOP_MSG_FILTER: {
+        UNUM32 filterNum;
+        UNUM32 k;
+        int found = 0;
+
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        if (!pInputData || pInputData->ItemType != PDU_IT_IO_UNUM32 || !pInputData->pData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        filterNum = *(UNUM32 *)pInputData->pData;
+
+        if (c->pActiveFilters && c->pActiveFilters->pFilterData) {
+            for (k = 0; k < c->pActiveFilters->NumFilterEntries; k++) {
+                if (c->pActiveFilters->pFilterData[k].FilterNumber == filterNum) {
+                    UNUM32 rem = c->pActiveFilters->NumFilterEntries - k - 1;
+                    if (rem > 0) {
+                        memmove(&c->pActiveFilters->pFilterData[k],
+                                &c->pActiveFilters->pFilterData[k + 1],
+                                rem * sizeof(PDU_IO_FILTER_DATA));
+                    }
+                    c->pActiveFilters->NumFilterEntries--;
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        c->FilterOverrideByIoCtl = 1;
+        LeaveCriticalSection(&g.GlobalLock);
+        return found ? PDU_STATUS_NOERROR : PDU_ERR_INVALID_PARAMETERS;
+    }
+
+    /* 9.5.15 PDU_IOCTL_CLEAR_MSG_FILTER (Link target) */
+    case PDU_IOCTL_CLEAR_MSG_FILTER:
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        if (c->pActiveFilters) {
+            if (c->pActiveFilters->pFilterData) free(c->pActiveFilters->pFilterData);
+            free(c->pActiveFilters);
+            c->pActiveFilters = NULL;
+        }
+        c->FilterOverrideByIoCtl = 1;
+        LOG1("PDUIoCtl: CLEAR_MSG_FILTER hCLL=%u", hCLL);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    /* 9.5.16 PDU_IOCTL_SET_EVENT_QUEUE_PROPERTIES (Link target) */
+    case PDU_IOCTL_SET_EVENT_QUEUE_PROPS: {
+        PDU_IO_EVENT_QUEUE_PROPERTY_DATA *qp;
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        if (c->CllState != PDU_CLLST_OFFLINE) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_CLL_CONNECTED;
+        }
+        if (!pInputData || pInputData->ItemType != PDU_IT_IO_EVENT_QUEUE_PROPERTY || !pInputData->pData) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        qp = (PDU_IO_EVENT_QUEUE_PROPERTY_DATA *)pInputData->pData;
+        if (qp->QueueMode > PDU_QUE_CIRCULAR) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_PARAMETERS;
+        }
+        EnterCriticalSection(&c->EvtQ.lock);
+        c->EvtQ.maxSize = qp->QueueSize;
+        c->EvtQ.mode = qp->QueueMode;
+        LeaveCriticalSection(&c->EvtQ.lock);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+    }
+
+    /* 9.5.17 PDU_IOCTL_SEND_BREAK (Link target) */
+    case PDU_IOCTL_SEND_BREAK:
+        c = GetConn(hCLL);
+        if (!c) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_INVALID_HANDLE;
+        }
+        if (c->CllState == PDU_CLLST_OFFLINE) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_CLL_NOT_CONNECTED;
+        }
+        if (g.LockedTxCLL != 0 && g.LockedTxCLL != hCLL) {
+            LeaveCriticalSection(&g.GlobalLock);
+            return PDU_ERR_RSC_LOCKED_BY_OTHER_CLL;
+        }
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_STATUS_NOERROR;
+
+    default:
+        LOG1("PDUIoCtl: Unsupported IoCtlCommandId=0x%08X", IoCtlCommandId);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_ID_NOT_SUPPORTED;
+    }
 }
 
-PDU_API T_PDU_UINT32 PDU_CALL VCIGetA2D(T_PDU_UINT32 hVci,
-	T_PDU_UINT32 ch,
-	T_PDU_UINT32 *value)
+/* =========================================================================
+ * Bosch / GM MDI Legacy & VCI Surface Stubs (preserved for ABI compatibility)
+ * ========================================================================= */
+PDU_API T_PDU_ERROR PDU_CALL PDUGetEventItems(void)
 {
-	logmsg("VCIGetA2D: STUB hVci=%u ch=%u", hVci, ch);
-	if (value) *value = 0;
-	return 0;
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUDestroyItems(void)
+{
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUGetDeviceIds(UNUM32 hMod, PDU_DEVICE_ITEM **pDeviceIdList)
+{
+    PDU_DEVICE_ITEM *item;
+    PDU_DEVICE_DATA *devs;
+    UNUSED(hMod);
+
+    if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    if (!pDeviceIdList) return PDU_ERR_INVALID_PARAMETERS;
+
+    item = (PDU_DEVICE_ITEM *)calloc(1, sizeof(PDU_DEVICE_ITEM));
+    if (!item) return PDU_ERR_FCT_FAILED;
+    devs = (PDU_DEVICE_DATA *)calloc(1, sizeof(PDU_DEVICE_DATA));
+    if (!devs) { free(item); return PDU_ERR_FCT_FAILED; }
+
+    item->ItemType = PDU_IT_DEVICE_ID;
+    item->NumEntries = 1;
+    item->pDeviceData = devs;
+
+    devs[0].hMod = g.ModuleHandle;
+    devs[0].hDev = 0;
+    devs[0].DeviceStatus = PDU_DEVST_AVAIL;
+
+    *pDeviceIdList = item;
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUOpenDevice(UNUM32 hMod, UNUM32 hDev, UNUM32 *phDev)
+{
+    UNUSED(hMod);
+    if (!g.Constructed) return PDU_ERR_PDUAPI_NOT_CONSTRUCTED;
+    if (!phDev) return PDU_ERR_INVALID_PARAMETERS;
+    if (hDev != 0) return PDU_ERR_INVALID_HANDLE;
+    *phDev = 0;
+    return PDU_STATUS_NOERROR;
+}
+
+PDU_API T_PDU_ERROR PDU_CALL PDUOpenResource(UNUM32 hMod, UNUM32 hRes, UNUM32 *pHConn)
+{
+    return PDUCreateComLogicalLink(hMod, NULL, hRes, NULL, pHConn, NULL);
+}
+
+PDU_API UNUM32 PDU_CALL VCIAPIDestruct(void)
+{
+    logmsg("VCIAPIDestruct: STUB");
+    return 0;
+}
+
+PDU_API UNUM32 PDU_CALL VCIConnect(char *name, UNUM32 *hVci)
+{
+    logmsg("VCIConnect: STUB name=%s", name ? name : "(null)");
+    if (hVci) *hVci = 1;
+    return 0;
+}
+
+PDU_API UNUM32 PDU_CALL VCIConnectIP(char *addr, UNUM32 *hVci)
+{
+    logmsg("VCIConnectIP: STUB addr=%s", addr ? addr : "(null)");
+    if (hVci) *hVci = 1;
+    return 0;
+}
+
+PDU_API UNUM32 PDU_CALL VCIDisconnect(UNUM32 hVci)
+{
+    logmsg("VCIDisconnect: STUB hVci=%u", hVci);
+    return 0;
+}
+
+PDU_API UNUM32 PDU_CALL VCIRegisterEventCallback(void *cb, void *ctx)
+{
+    logmsg("VCIRegisterEventCallback: STUB cb=%p ctx=%p", cb, ctx);
+    return 0;
+}
+
+PDU_API UNUM32 PDU_CALL VCISetLogServer(char *addr, UNUM32 port)
+{
+    logmsg("VCISetLogServer: STUB addr=%s port=%u", addr ? addr : "(null)", port);
+    return 0;
+}
+
+PDU_API UNUM32 PDU_CALL VCIStopLogging(void)
+{
+    logmsg("VCIStopLogging: STUB");
+    return 0;
+}
+
+PDU_API UNUM32 PDU_CALL VCIGetLED(UNUM32 hVci, UNUM32 led, UNUM32 *state)
+{
+    logmsg("VCIGetLED: STUB hVci=%u led=%u", hVci, led);
+    if (state) *state = 0;
+    return 0;
+}
+
+PDU_API UNUM32 PDU_CALL VCIGetA2D(UNUM32 hVci, UNUM32 ch, UNUM32 *value)
+{
+    logmsg("VCIGetA2D: STUB hVci=%u ch=%u", hVci, ch);
+    if (value) *value = 0;
+    return 0;
 }
