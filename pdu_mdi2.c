@@ -4278,7 +4278,10 @@ static UNUM32 LookupMdfObjectId(UNUM32 pduObjectType, const CHAR8 *pShortname)
         if (strcmp(pShortname, "LOW") == 0) return 2UL;
         if (strcmp(pShortname, "K") == 0) return 3UL;
         if (strcmp(pShortname, "L") == 0) return 4UL;
+        if (strcmp(pShortname, "TX") == 0) return 5UL;
+        if (strcmp(pShortname, "RX") == 0) return 6UL;
         if (strcmp(pShortname, "PLUS") == 0) return PINTYPE_PLUS;
+        if (strcmp(pShortname, "MINUS") == 0) return 8UL;
         if (strcmp(pShortname, "SINGLE") == 0) return 9UL;
         return PDU_ID_UNDEF;
 
