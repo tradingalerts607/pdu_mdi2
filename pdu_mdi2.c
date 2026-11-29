@@ -720,8 +720,9 @@ typedef void (PDU_CALL *CALLBACKFNC)(
 #define J2534_STATUS_NOERROR                0x00L
 #define J2534_ERR_DEVICE_NOT_CONNECTED      0x08L
 #define J2534_ERR_TIMEOUT                   0x09L
+#define J2534_ERR_DEVICE_IN_USE             0x0EL
 #define J2534_ERR_BUFFER_EMPTY              0x10L
-#define J2534_ERR_DEVICE_IN_USE             0x14L
+#define J2534_ERR_CHANNEL_IN_USE            0x14L
 #define J2534_MAX_DATA_SIZE                 4128
 
 #define IOCTL_GET_CONFIG                    0x01UL
@@ -3158,16 +3159,28 @@ static int HasActiveVpwRxCoP(void)
 
 static unsigned __stdcall RxThreadProc(void *pArg)
 {
-    PASSTHRU_MSG msgs[16];
+    PASSTHRU_MSG msg;
+    unsigned long statPolls = 0;
+    unsigned long statRet0 = 0;
+    unsigned long statEmpty = 0;
+    unsigned long statTimeout = 0;
+    unsigned long statOther = 0;
+    long lastOtherRet = 0;
+    unsigned long statRx = 0;
+    unsigned long statEcho = 0;
+    unsigned long statInd = 0;
+    pdu_u64 lastStatLogUs = GetTimestampUs64();
+
     UNUSED(pArg);
     logmsg("RxThread STARTED");
 
     while (g.RxThreadRun) {
         unsigned long chanId;
-        unsigned long numMsgs = 16;
-        unsigned long k;
+        unsigned long numMsgs = 1;
         int recentTxHold = 0;
+        int gotMsg = 0;
         long ret;
+        pdu_u64 postReadUs;
 
         EnterCriticalSection(&g.GlobalLock);
         chanId = g.VpwChannelOpen ? g.VpwChannelID : (unsigned long)-1;
@@ -3194,52 +3207,94 @@ static unsigned __stdcall RxThreadProc(void *pArg)
             continue;
         }
 
-        for (k = 0; k < 16; k++) {
-            msgs[k].ProtocolID = J2534_J1850VPW;
-            msgs[k].RxStatus = 0;
-            msgs[k].TxFlags = 0;
-            msgs[k].Timestamp = 0;
-            msgs[k].DataSize = 0;
-            msgs[k].ExtraDataIndex = 0;
-        }
+        msg.ProtocolID = J2534_J1850VPW;
+        msg.RxStatus = 0;
+        msg.TxFlags = 0;
+        msg.Timestamp = 0;
+        msg.DataSize = 0;
+        msg.ExtraDataIndex = 0;
+        memset(msg.Data, 0, 16);
 
-        ret = g.pfReadMsgs(chanId, msgs, &numMsgs, 30);
+        /* Request 1 message at a time (10 ms timeout):
+         * 1) Returns J2534_STATUS_NOERROR immediately as soon as 1 VPW frame arrives
+         *    instead of blocking up to 30 ms waiting for 16 frames and returning ERR_TIMEOUT (9).
+         * 2) Minimizes smj2534.dll internal channel lock hold time during concurrent pfWriteMsgs. */
+        ret = g.pfReadMsgs(chanId, &msg, &numMsgs, 10);
         if (!g.RxThreadRun) break;
 
-        if (ret == J2534_STATUS_NOERROR && numMsgs > 0) {
+        statPolls++;
+        if (ret == J2534_STATUS_NOERROR) {
+            statRet0++;
+        } else if (ret == J2534_ERR_BUFFER_EMPTY) {
+            statEmpty++;
+        } else if (ret == J2534_ERR_TIMEOUT) {
+            statTimeout++;
+        } else {
+            statOther++;
+            lastOtherRet = ret;
+        }
+
+        /* SAE J2534-1 04.04: accept populated messages on STATUS_NOERROR or partial ERR_TIMEOUT */
+        gotMsg = ((ret == J2534_STATUS_NOERROR || ret == J2534_ERR_TIMEOUT) &&
+                  numMsgs > 0 &&
+                  (msg.DataSize > 0 || (msg.RxStatus & (START_OF_MSG | RX_BREAK | TX_INDICATION)) != 0));
+
+        postReadUs = GetTimestampUs64();
+        if ((postReadUs - lastStatLogUs) >= ((pdu_u64)2000000)) {
+            logmsg("RxThread stats: polls=%lu ret0=%lu empty=%lu to=%lu other=%lu(last=%ld) rx=%lu echo=%lu ind=%lu",
+                statPolls, statRet0, statEmpty, statTimeout, statOther, lastOtherRet,
+                statRx, statEcho, statInd);
+            lastStatLogUs = postReadUs;
+        }
+
+        if (gotMsg) {
             CB_BATCH cbs;
-            unsigned long m;
-            pdu_u64 nowUs;
             int i;
 
-            for (m = 0; m < numMsgs; m++) {
-                if ((msgs[m].RxStatus & TX_MSG_TYPE) == 0 && msgs[m].DataSize > 0) {
-                    logmsg("RxThread: raw[%lu] rxSt=0x%lX len=%lu [%02X %02X %02X %02X %02X %02X]",
-                        m, msgs[m].RxStatus, msgs[m].DataSize,
-                        msgs[m].DataSize > 0 ? msgs[m].Data[0] : 0,
-                        msgs[m].DataSize > 1 ? msgs[m].Data[1] : 0,
-                        msgs[m].DataSize > 2 ? msgs[m].Data[2] : 0,
-                        msgs[m].DataSize > 3 ? msgs[m].Data[3] : 0,
-                        msgs[m].DataSize > 4 ? msgs[m].Data[4] : 0,
-                        msgs[m].DataSize > 5 ? msgs[m].Data[5] : 0);
+            if ((msg.RxStatus & TX_MSG_TYPE) != 0) {
+                statEcho++;
+                if (statEcho <= 8) {
+                    logmsg("RxThread: ECHO[%lu] ret=%ld rxSt=0x%lX len=%lu [%02X %02X %02X %02X]",
+                        statEcho, ret, msg.RxStatus, msg.DataSize,
+                        msg.DataSize > 0 ? msg.Data[0] : 0,
+                        msg.DataSize > 1 ? msg.Data[1] : 0,
+                        msg.DataSize > 2 ? msg.Data[2] : 0,
+                        msg.DataSize > 3 ? msg.Data[3] : 0);
+                }
+            } else if (msg.DataSize > 0) {
+                statRx++;
+                logmsg("RxThread: raw[%lu] ret=%ld rxSt=0x%lX len=%lu [%02X %02X %02X %02X %02X %02X]",
+                    statRx, ret, msg.RxStatus, msg.DataSize,
+                    msg.DataSize > 0 ? msg.Data[0] : 0,
+                    msg.DataSize > 1 ? msg.Data[1] : 0,
+                    msg.DataSize > 2 ? msg.Data[2] : 0,
+                    msg.DataSize > 3 ? msg.Data[3] : 0,
+                    msg.DataSize > 4 ? msg.Data[4] : 0,
+                    msg.DataSize > 5 ? msg.Data[5] : 0);
+            } else {
+                statInd++;
+                if (statInd <= 8) {
+                    logmsg("RxThread: IND[%lu] ret=%ld rxSt=0x%lX", statInd, ret, msg.RxStatus);
                 }
             }
 
-            cb_batch_init(&cbs);
-            EnterCriticalSection(&g.GlobalLock);
-            nowUs = GetTimestampUs64();
-            for (m = 0; m < numMsgs; m++) {
+            if (msg.DataSize > 0) {
+                cb_batch_init(&cbs);
+                EnterCriticalSection(&g.GlobalLock);
+                postReadUs = GetTimestampUs64();
                 for (i = 0; i < MAX_CONNECTIONS; i++) {
                     if (g.Connections[i].InUse &&
                         g.Connections[i].BusTypeId == BUSTYPE_J1850_VPW &&
                         g.Connections[i].CllState != PDU_CLLST_OFFLINE) {
-                        DispatchRxToCll(&g.Connections[i], &msgs[m], nowUs, &cbs);
+                        DispatchRxToCll(&g.Connections[i], &msg, postReadUs, &cbs);
                     }
                 }
-            }
-            LeaveCriticalSection(&g.GlobalLock);
+                LeaveCriticalSection(&g.GlobalLock);
 
-            cb_batch_fire(&cbs);
+                cb_batch_fire(&cbs);
+            }
+            /* Drain any additional queued frames immediately without sleeping */
+            continue;
         } else if (ret == J2534_ERR_BUFFER_EMPTY || ret == J2534_ERR_TIMEOUT ||
                    (ret == J2534_STATUS_NOERROR && numMsgs == 0)) {
             Sleep(2);
@@ -3285,12 +3340,18 @@ static unsigned __stdcall RxThreadProc(void *pArg)
             cb_batch_fire(&cbs);
             break;
         } else {
-            logmsg("RxThread: pfReadMsgs unexpected ret=%ld numMsgs=%lu", ret, numMsgs);
+            char errDesc[256];
+            errDesc[0] = '\0';
+            if (g.pfGetLastError) {
+                g.pfGetLastError(errDesc);
+            }
+            logmsg("RxThread: pfReadMsgs unexpected ret=%ld numMsgs=%lu err=\"%s\"", ret, numMsgs, errDesc);
             Sleep(10);
         }
     }
 
-    logmsg("RxThread EXIT");
+    logmsg("RxThread EXIT (polls=%lu ret0=%lu empty=%lu to=%lu other=%lu rx=%lu echo=%lu ind=%lu)",
+        statPolls, statRet0, statEmpty, statTimeout, statOther, statRx, statEcho, statInd);
     return 0;
 }
 
@@ -3417,7 +3478,7 @@ static int LoadAndProbeJ2534(void)
         g.DeviceOpen = 1;
         return 1;
     }
-    if (r == J2534_ERR_DEVICE_IN_USE || r == 0x0EL) {
+    if (r == J2534_ERR_DEVICE_IN_USE || r == J2534_ERR_CHANNEL_IN_USE) {
         FreeLibrary(g.hJ2534Dll);
         g.hJ2534Dll = NULL;
         return -2;
