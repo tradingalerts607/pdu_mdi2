@@ -1797,7 +1797,7 @@ static void PromoteWorkingComParams(PDU_CONN_STATE *c, CB_BATCH *cbs)
         T_PDU_PC cls = g_ComParamDefs[i].ParamClass;
         UNUM32 pid = g_ComParamDefs[i].ComParamId;
 
-        if (cls == PDU_PC_BUSTYPE) {
+        if (cls == PDU_PC_BUSTYPE && c->BusTypeId == BUSTYPE_J1850_VPW) {
             UNUM32 wVal = ReadParamU32(&c->WorkingCP.Items[i], 0);
             UNUM32 curPhys = wVal;
             if (pid == CP_Baudrate) curPhys = g.PhysBaudrate;
@@ -4706,6 +4706,13 @@ PDU_API T_PDU_ERROR PDU_CALL PDUConnect(UNUM32 hMod, UNUM32 hCLL)
         return PDU_ERR_CLL_CONNECTED;
     }
 
+    /* Non-VPW auxiliary links (e.g. GMLAN CAN scan on Class 2 vehicle): fail fast so Tech2Win switches to Class 2 VPW! */
+    if (c->BusTypeId != BUSTYPE_J1850_VPW) {
+        LOG1("PDUConnect: Rejecting non-VPW auxiliary bus=0x%08X on hCLL=%u -> PDU_ERR_FCT_FAILED", c->BusTypeId, hCLL);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_FCT_FAILED;
+    }
+
     /* 9.4.11.2(b/c): Move Working ComParams & Working URID into Active buffers */
     PromoteWorkingComParams(c, &cbs);
     Cll_SyncURID(c);
@@ -4758,6 +4765,14 @@ PDU_API T_PDU_ERROR PDU_CALL PDUDisconnect(UNUM32 hMod, UNUM32 hCLL)
         return PDU_ERR_INVALID_HANDLE;
     }
     if (c->CllState == PDU_CLLST_OFFLINE) {
+        if (c->BusTypeId != BUSTYPE_J1850_VPW) {
+            /* Emit 0x8050 OFFLINE event for aborted auxiliary non-VPW link so Tech2Win teardown never waits 10s */
+            PushCllStatusEvent(c, PDU_HANDLE_UNDEF, NULL, PDU_CLLST_OFFLINE, &cbs);
+            LeaveCriticalSection(&g.GlobalLock);
+            cb_batch_fire(&cbs);
+            LOG1("PDUDisconnect: Aux non-VPW hCLL=%u fast OFFLINE ack", hCLL);
+            return PDU_STATUS_NOERROR;
+        }
         LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_CLL_NOT_CONNECTED;
     }
@@ -5103,6 +5118,11 @@ PDU_API T_PDU_ERROR PDU_CALL PDUSetUniqueRespIdTable(
         LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_INVALID_HANDLE;
     }
+    if (c->BusTypeId != BUSTYPE_J1850_VPW) {
+        LOG1("PDUSetUniqueRespIdTable: Rejecting non-VPW auxiliary bus=0x%08X on hCLL=%u", c->BusTypeId, hCLL);
+        LeaveCriticalSection(&g.GlobalLock);
+        return PDU_ERR_COMPARAM_NOT_SUPPORTED;
+    }
 
     /* 9.4.28.2(b) & Table 37: Verify all ComParams belong to PDU_PC_UNIQUE_ID */
     for (i = 0; i < pUniqueRespIdTable->NumEntries; i++) {
@@ -5202,6 +5222,20 @@ PDU_API T_PDU_ERROR PDU_CALL PDUStartComPrimitive(
         return PDU_ERR_INVALID_HANDLE;
     }
     if (c->CllState == PDU_CLLST_OFFLINE) {
+        if (c->BusTypeId != BUSTYPE_J1850_VPW &&
+            (CoPType == PDU_COPT_UPDATEPARAM || CoPType == PDU_COPT_STOPCOMM)) {
+            hNewCoP = g.NextCoPHandle++;
+            if (g.NextCoPHandle == 0 || g.NextCoPHandle >= PDU_ID_UNDEF) g.NextCoPHandle = 1;
+            *phCoP = hNewCoP;
+            RecordFinishedCoP(c, hNewCoP, PDU_COPST_FINISHED);
+            if (!c->SuppressExecuting) {
+                PushCllStatusEvent(c, hNewCoP, pCoPTag, PDU_COPST_EXECUTING, &cbs);
+            }
+            PushCllStatusEvent(c, hNewCoP, pCoPTag, PDU_COPST_FINISHED, &cbs);
+            LeaveCriticalSection(&g.GlobalLock);
+            cb_batch_fire(&cbs);
+            return PDU_STATUS_NOERROR;
+        }
         LeaveCriticalSection(&g.GlobalLock);
         return PDU_ERR_CLL_NOT_CONNECTED;
     }
