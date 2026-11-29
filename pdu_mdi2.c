@@ -1078,17 +1078,17 @@ static const MDF_COMPARAM_DEF g_ComParamDefs[] = {
     { 0x3015UL, "CP_SamplesPerBit",             NULL, PDU_PT_UNUM32, PDU_PC_BUSTYPE, 0UL, 0, 0, 0 },
     { 0x3016UL, "CP_SyncJumpWidth",             NULL, PDU_PT_UNUM32, PDU_PC_BUSTYPE, 15UL, 0, 0, 0 },
     { 0x3017UL, "CP_K_L_LineInit",              NULL, PDU_PT_UNUM32, PDU_PC_INIT,    0UL, 0, 0, 0 },
-    { 0x3018UL, "CP_CanFillerByte",             NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x3019UL, "CP_CanFillerByteHandling",     NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x301AUL, "CP_CanPhysReqExtAddr",         NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x301BUL, "CP_CanPhysReqFormat",          NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x301CUL, "CP_CanPhysReqId",              NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x301DUL, "CP_CanRespUSDTExtAddr",        NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x301EUL, "CP_CanRespUSDTFormat",         NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x301FUL, "CP_CanRespUSDTId",             NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x3020UL, "CP_CanRespUUDTExtAddr",        NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x3021UL, "CP_CanRespUUDTFormat",         NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
-    { 0x3022UL, "CP_CanRespUUDTId",             NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
+    { 0x3018UL, "CP_CanFillerByte",             NULL, PDU_PT_UNUM32, PDU_PC_COM,       0UL, 0, 0, 0 },
+    { 0x3019UL, "CP_CanFillerByteHandling",     NULL, PDU_PT_UNUM32, PDU_PC_COM,       0UL, 0, 0, 0 },
+    { 0x301AUL, "CP_CanPhysReqExtAddr",         NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
+    { 0x301BUL, "CP_CanPhysReqFormat",          NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
+    { 0x301CUL, "CP_CanPhysReqId",              NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
+    { 0x301DUL, "CP_CanRespUSDTExtAddr",        NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
+    { 0x301EUL, "CP_CanRespUSDTFormat",         NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
+    { 0x301FUL, "CP_CanRespUSDTId",             NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
+    { 0x3020UL, "CP_CanRespUUDTExtAddr",        NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
+    { 0x3021UL, "CP_CanRespUUDTFormat",         NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
+    { 0x3022UL, "CP_CanRespUUDTId",             NULL, PDU_PT_UNUM32, PDU_PC_UNIQUE_ID, 0UL, 0, 0, 0 },
     { 0x3023UL, "CP_P3Min_J2740",               NULL, PDU_PT_UNUM32, PDU_PC_TIMING,  0UL, 0, 0, 0 },
     { 0x3024UL, "CP_SetPollResponse",           NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
     { 0x3025UL, "CP_SetRelinquishMastership",   NULL, PDU_PT_UNUM32, PDU_PC_COM,     0UL, 0, 0, 0 },
@@ -1119,7 +1119,8 @@ static int IsUridParamId(UNUM32 paramId)
     return (paramId == CP_EcuRespSourceAddress ||
             paramId == CP_PhysRespFormatPriorityType ||
             paramId == CP_FuncRespFormatPriorityType ||
-            paramId == CP_FuncRespTargetAddr);
+            paramId == CP_FuncRespTargetAddr ||
+            (paramId >= 0x301AUL && paramId <= 0x3022UL));
 }
 
 /* =========================================================================
@@ -1308,7 +1309,9 @@ static struct {
 
     /* Background RX & CoP timer worker threads */
     HANDLE                     hRxThread;
+    HANDLE                     hRxWakeEvent;
     volatile int               RxThreadRun;
+    pdu_u64                    LastVpwTxDoneUs;
     HANDLE                     hWorkerThread;
     HANDLE                     hWorkerWakeEvent;
     volatile int               WorkerThreadRun;
@@ -2082,12 +2085,17 @@ static void EnsureHardwarePassAllFilter(void)
     PASSTHRU_MSG pat;
     unsigned long fid = 0;
     long ret;
+    long clrRet = 0;
 
     if (!g.VpwChannelOpen || g.VpwChannelID == (unsigned long)-1) return;
     if (g.VpwPassAllFilterID != (unsigned long)-1) return;
 
     if (g.pfIoctl) {
-        g.pfIoctl(g.VpwChannelID, IOCTL_CLEAR_MSG_FILTERS, NULL, NULL);
+        clrRet = g.pfIoctl(g.VpwChannelID, IOCTL_CLEAR_MSG_FILTERS, NULL, NULL);
+        if (clrRet != J2534_STATUS_NOERROR) {
+            /* Legacy SM2 clear-filter fallback ID 9 */
+            clrRet = g.pfIoctl(g.VpwChannelID, 9UL, NULL, NULL);
+        }
     }
 
     memset(&mask, 0, sizeof(mask));
@@ -2100,7 +2108,7 @@ static void EnsureHardwarePassAllFilter(void)
     pat.Data[0] = 0x00;
 
     ret = g.pfStartFilter(g.VpwChannelID, J2534_PASS_FILTER, &mask, &pat, NULL, &fid);
-    logmsg("EnsureHardwarePassAllFilter: ret=%ld fid=%lu", ret, fid);
+    logmsg("EnsureHardwarePassAllFilter: clr=%ld startRet=%ld fid=%lu", clrRet, ret, fid);
     if (ret == J2534_STATUS_NOERROR) {
         g.VpwPassAllFilterID = fid;
     }
@@ -2180,7 +2188,7 @@ static void RecordFinishedCoP(PDU_CONN_STATE *c, UNUM32 hCoP, T_PDU_STATUS final
 static int LookupFinishedCoP(PDU_CONN_STATE *c, UNUM32 hCoP, T_PDU_STATUS *pState)
 {
     UNUM32 i;
-    if (!c) return 0;
+    if (!c || hCoP == 0 || hCoP == PDU_HANDLE_UNDEF) return 0;
     for (i = 0; i < FINISHED_COP_RING_SZ; i++) {
         if (c->FinishedRing[i].hCoP == hCoP) {
             if (pState) *pState = c->FinishedRing[i].FinalState;
@@ -2225,8 +2233,8 @@ static void CancelAllCoPs(PDU_CONN_STATE *c, int emitEvents, CB_BATCH *cbs)
     }
 }
 
-/* 11.1.4.18.2 - 11.1.4.18.5 Expected Response Matching */
-static int MatchExpectedResponse(const COP_SLOT *cop, int rawMode, UNUM32 urid,
+/* 11.1.4.18.2 - 11.1.4.18.5 Expected Response Matching (Ghidra FUN_10013f60 parity) */
+static int MatchExpectedResponse(const COP_SLOT *cop, int rawMode, int checkUrid, UNUM32 urid,
                                  const UNUM8 *payload, UNUM32 payloadLen,
                                  UNUM32 *pAcceptanceId, UNUM32 *pResponseType)
 {
@@ -2248,8 +2256,8 @@ static int MatchExpectedResponse(const COP_SLOT *cop, int rawMode, UNUM32 urid,
         int uridOk = 1;
         int bytesOk = 1;
 
-        /* 11.1.4.18.2: Filter by pUniqueRespIds if NumUniqueRespIds > 0 */
-        if (er->NumUniqueRespIds > 0 && er->pUniqueRespIds) {
+        /* 11.1.4.18.2: Filter by pUniqueRespIds ONLY when Non-Raw URID table is active */
+        if (checkUrid && er->NumUniqueRespIds > 0 && er->pUniqueRespIds) {
             uridOk = 0;
             for (u = 0; u < er->NumUniqueRespIds; u++) {
                 if (er->pUniqueRespIds[u] == urid) {
@@ -2332,6 +2340,14 @@ static long TransmitCoPFrame(PDU_CONN_STATE *c, COP_SLOT *cop)
     unsigned long numMsgs = 1;
     long ret;
 
+    /* Auxiliary non-VPW GM links (e.g. HS-CAN / SW-CAN probe on non-CAN vehicle): never touch VPW bus! */
+    if (c->BusTypeId != BUSTYPE_J1850_VPW) {
+        logmsg("TX aux non-VPW CLL=%u bus=0x%X hCoP=%u skipped (no physical transceiver)",
+            c->hCLL, c->BusTypeId, cop->hCoP);
+        cop->TxMsgDoneTimestampUs = GetTimestampUs();
+        return J2534_STATUS_NOERROR;
+    }
+
     if (!g.VpwChannelOpen || g.VpwChannelID == (unsigned long)-1 || !g.pfWriteMsgs) {
         return -1;
     }
@@ -2343,10 +2359,11 @@ static long TransmitCoPFrame(PDU_CONN_STATE *c, COP_SLOT *cop)
         c->hCLL, cop->hCoP, tx.DataSize,
         tx.Data[0], tx.Data[1], tx.Data[2], tx.Data[3]);
 
-    ret = g.pfWriteMsgs(g.VpwChannelID, &tx, &numMsgs, 100);
+    ret = g.pfWriteMsgs(g.VpwChannelID, &tx, &numMsgs, 500);
     logmsg("TX pfWriteMsgs ret=%ld numMsgs=%lu", ret, numMsgs);
     if (ret == J2534_STATUS_NOERROR) {
         cop->TxMsgDoneTimestampUs = GetTimestampUs();
+        g.LastVpwTxDoneUs = GetTimestampUs64();
     }
     return ret;
 }
@@ -2363,7 +2380,7 @@ static void StepCllPrimitives(PDU_CONN_STATE *c, pdu_u64 nowUs, CB_BATCH *cbs)
                 (g.LockedTxCLL != 0 && g.LockedTxCLL != c->hCLL);
 
     /* 1. Handle Tester Present if COMM_STARTED and enabled (Table 4 & 9.2.6.3.2(e)) */
-    if (!txBlocked && !c->RawMode && c->CllState == PDU_CLLST_COMM_STARTED) {
+    if (c->BusTypeId == BUSTYPE_J1850_VPW && !txBlocked && !c->RawMode && c->CllState == PDU_CLLST_COMM_STARTED) {
         UNUM32 tpEnable = CpBuffer_GetU32(&c->ActiveCP, CP_TesterPresentHandling, 0);
         if (tpEnable != 0 && nowUs >= c->NextTesterPresentUs) {
             PDU_PARAM_ITEM *tpMsgIt = CpBuffer_Find(&c->ActiveCP, CP_TesterPresentMessage);
@@ -2483,7 +2500,9 @@ static void StepCllPrimitives(PDU_CONN_STATE *c, pdu_u64 nowUs, CB_BATCH *cbs)
                 }
                 PromoteWorkingComParams(c, cbs);
                 Cll_SyncURID(c);
-                EnsureHardwarePassAllFilter();
+                if (c->BusTypeId == BUSTYPE_J1850_VPW) {
+                    EnsureHardwarePassAllFilter();
+                }
                 if (c->CllState == PDU_CLLST_COMM_STARTED &&
                     CpBuffer_GetU32(&c->ActiveCP, CP_TesterPresentHandling, 0) != 0) {
                     c->NextTesterPresentUs = nowUs; /* Table 4 NOTE 1: send immediately */
@@ -2601,10 +2620,13 @@ static void StepCllPrimitives(PDU_CONN_STATE *c, pdu_u64 nowUs, CB_BATCH *cbs)
                         /* Infinite receive: only arm timer if CP_CyclicRespTimeout > 0 */
                         cop->WaitingForRx = (cop->Snap.CyclicRespTimeoutUs > 0) ? 1 : 0;
                         cop->RxDeadlineUs = (cop->Snap.CyclicRespTimeoutUs > 0) ? (nowUs + cop->Snap.CyclicRespTimeoutUs) : 0;
+                        if (c->BusTypeId == BUSTYPE_J1850_VPW && g.hRxWakeEvent) SetEvent(g.hRxWakeEvent);
                     } else {
                         UNUM32 toUs = cop->Snap.P2MaxUs;
+                        if (c->BusTypeId != BUSTYPE_J1850_VPW && (toUs == 0 || toUs > 50000UL)) toUs = 50000UL;
                         cop->WaitingForRx = (toUs > 0) ? 1 : 0;
                         cop->RxDeadlineUs = (toUs > 0) ? (nowUs + toUs) : 0;
+                        if (c->BusTypeId == BUSTYPE_J1850_VPW && g.hRxWakeEvent) SetEvent(g.hRxWakeEvent);
                     }
                     continue;
                 }
@@ -2647,8 +2669,10 @@ static void StepCllPrimitives(PDU_CONN_STATE *c, pdu_u64 nowUs, CB_BATCH *cbs)
                     UNUM32 toUs = (cop->NumReceiveCycles == -1 && cop->Snap.CyclicRespTimeoutUs > 0)
                         ? cop->Snap.CyclicRespTimeoutUs
                         : cop->Snap.P2MaxUs;
+                    if (c->BusTypeId != BUSTYPE_J1850_VPW && (toUs == 0 || toUs > 50000UL)) toUs = 50000UL;
                     cop->WaitingForRx = 1;
                     cop->RxDeadlineUs = (toUs > 0) ? (nowUs + toUs) : (nowUs + ((pdu_u64)100000));
+                    if (c->BusTypeId == BUSTYPE_J1850_VPW && g.hRxWakeEvent) SetEvent(g.hRxWakeEvent);
                 }
             }
         }
@@ -2659,8 +2683,10 @@ static void StepCllPrimitives(PDU_CONN_STATE *c, pdu_u64 nowUs, CB_BATCH *cbs)
 static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 nowUs, CB_BATCH *cbs)
 {
     int isEcho;
+    int checkUrid;
     int pass;
     int i;
+    int isDiagHdr;
     UNUM32 urid = PDU_ID_UNDEF;
     UNUM8 testerAddr;
     UNUM32 hdrBytes = 0;
@@ -2675,7 +2701,10 @@ static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 
     if (!c || !c->InUse || c->CllState == PDU_CLLST_OFFLINE) return;
     if (!msg || msg->DataSize == 0) return;
 
-    isEcho = (msg->RxStatus & (TX_MSG_TYPE | TX_INDICATION)) != 0;
+    isDiagHdr = (msg->Data[0] == 0x6C || msg->Data[0] == 0x48 || msg->Data[0] == 0x2C || msg->Data[0] == 0x68);
+
+    /* smj2534.dll marks transmit echoes strictly via TX_MSG_TYPE (0x01) */
+    isEcho = (msg->RxStatus & TX_MSG_TYPE) != 0;
     if (isEcho) {
         UNUM32 lb = CpBuffer_GetU32(&c->ActiveCP, CP_Loopback, g.PhysLoopback);
         UNUM32 txInd = CpBuffer_GetU32(&c->ActiveCP, CP_TransmitIndEnable, g.PhysTransmitInd);
@@ -2683,12 +2712,20 @@ static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 
     } else {
         /* 9.5.13: Pass/Block filters apply to received messages, not indications/loopbacks */
         if (!Cll_PassSoftwareFilters(c, msg)) {
+            if (isDiagHdr) {
+                logmsg("RX DROP (swFilter) CLL=%u len=%lu [%02X %02X %02X %02X]",
+                    c->hCLL, msg->DataSize, msg->Data[0], msg->Data[1], msg->Data[2], msg->Data[3]);
+            }
             return;
         }
     }
 
     testerAddr = (UNUM8)(CpBuffer_GetU32(&c->ActiveCP, CP_TesterSourceAddress, 0xF1UL) & 0xFF);
     if (!isEcho && !MatchURID(c, msg->Data, (UNUM32)msg->DataSize, testerAddr, &urid)) {
+        if (isDiagHdr) {
+            logmsg("RX DROP (URID) CLL=%u len=%lu [%02X %02X %02X %02X]",
+                c->hCLL, msg->DataSize, msg->Data[0], msg->Data[1], msg->Data[2], msg->Data[3]);
+        }
         return;
     }
 
@@ -2702,6 +2739,7 @@ static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 
     }
     payloadPtr = msg->Data + hdrBytes;
     payloadLen = (UNUM32)msg->DataSize - hdrBytes;
+    checkUrid = (!c->RawMode && c->ActiveURID.NumEntries > 0) ? 1 : 0;
 
     /*
      * Table 9 & 9.4.28.7.2(c) Binding Priority:
@@ -2719,7 +2757,7 @@ static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 
             isRecvOnlySlot = (cop->NumSendCycles == 0 || cop->InRecvOnlyMode);
             if ((pass == 0 && isRecvOnlySlot) || (pass == 1 && !isRecvOnlySlot)) continue;
 
-            if (MatchExpectedResponse(cop, c->RawMode, urid, payloadPtr, payloadLen,
+            if (MatchExpectedResponse(cop, c->RawMode, checkUrid, urid, payloadPtr, payloadLen,
                                       &matchedAccId, &matchedRespType)) {
                 boundCop = cop;
                 break;
@@ -2728,6 +2766,14 @@ static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 
     }
 
     if (!boundCop) {
+        if (isDiagHdr && !isEcho) {
+            logmsg("RX DROP (noBoundCoP) CLL=%u len=%u [%02X %02X %02X %02X]",
+                c->hCLL, payloadLen,
+                payloadLen > 0 ? payloadPtr[0] : 0,
+                payloadLen > 1 ? payloadPtr[1] : 0,
+                payloadLen > 2 ? payloadPtr[2] : 0,
+                payloadLen > 3 ? payloadPtr[3] : 0);
+        }
         return; /* Table 9: Unbound messages are discarded */
     }
 
@@ -2918,6 +2964,24 @@ static unsigned __stdcall WorkerThreadProc(void *pArg)
     return 0;
 }
 
+static int HasActiveVpwRxCoP(void)
+{
+    int i, j;
+    for (i = 0; i < MAX_CONNECTIONS; i++) {
+        const PDU_CONN_STATE *c = &g.Connections[i];
+        if (!c->InUse || c->BusTypeId != BUSTYPE_J1850_VPW || c->CllState == PDU_CLLST_OFFLINE) {
+            continue;
+        }
+        for (j = 0; j < MAX_COPS_PER_CLL; j++) {
+            const COP_SLOT *cop = &c->CoPs[j];
+            if (cop->InUse && cop->State == PDU_COPST_EXECUTING && cop->NumReceiveCycles != 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static unsigned __stdcall RxThreadProc(void *pArg)
 {
     PASSTHRU_MSG msgs[16];
@@ -2927,18 +2991,45 @@ static unsigned __stdcall RxThreadProc(void *pArg)
     while (g.RxThreadRun) {
         unsigned long chanId;
         unsigned long numMsgs = 16;
+        unsigned long k;
+        int recentTxHold = 0;
         long ret;
 
         EnterCriticalSection(&g.GlobalLock);
         chanId = g.VpwChannelOpen ? g.VpwChannelID : (unsigned long)-1;
+        if (chanId != (unsigned long)-1 && !HasActiveVpwRxCoP() && g.LastVpwTxDoneUs != 0) {
+            pdu_u64 ageUs = GetTimestampUs64() - g.LastVpwTxDoneUs;
+            if (ageUs < ((pdu_u64)75000)) {
+                /* Hold hardware RX FIFO briefly after synchronous J2534 SendOnly TX so
+                 * client's immediately-following RecvOnly CoP registration never misses ECU reply! */
+                recentTxHold = 1;
+            }
+        }
         LeaveCriticalSection(&g.GlobalLock);
 
         if (chanId == (unsigned long)-1 || !g.pfReadMsgs) {
             Sleep(10);
             continue;
         }
+        if (recentTxHold) {
+            if (g.hRxWakeEvent) {
+                WaitForSingleObject(g.hRxWakeEvent, 5);
+            } else {
+                Sleep(2);
+            }
+            continue;
+        }
 
-        ret = g.pfReadMsgs(chanId, msgs, &numMsgs, 25);
+        for (k = 0; k < 16; k++) {
+            msgs[k].ProtocolID = J2534_J1850VPW;
+            msgs[k].RxStatus = 0;
+            msgs[k].TxFlags = 0;
+            msgs[k].Timestamp = 0;
+            msgs[k].DataSize = 0;
+            msgs[k].ExtraDataIndex = 0;
+        }
+
+        ret = g.pfReadMsgs(chanId, msgs, &numMsgs, 30);
         if (!g.RxThreadRun) break;
 
         if (ret == J2534_STATUS_NOERROR && numMsgs > 0) {
@@ -2946,6 +3037,19 @@ static unsigned __stdcall RxThreadProc(void *pArg)
             unsigned long m;
             pdu_u64 nowUs;
             int i;
+
+            for (m = 0; m < numMsgs; m++) {
+                if ((msgs[m].RxStatus & TX_MSG_TYPE) == 0 && msgs[m].DataSize > 0) {
+                    logmsg("RxThread: raw[%lu] rxSt=0x%lX len=%lu [%02X %02X %02X %02X %02X %02X]",
+                        m, msgs[m].RxStatus, msgs[m].DataSize,
+                        msgs[m].DataSize > 0 ? msgs[m].Data[0] : 0,
+                        msgs[m].DataSize > 1 ? msgs[m].Data[1] : 0,
+                        msgs[m].DataSize > 2 ? msgs[m].Data[2] : 0,
+                        msgs[m].DataSize > 3 ? msgs[m].Data[3] : 0,
+                        msgs[m].DataSize > 4 ? msgs[m].Data[4] : 0,
+                        msgs[m].DataSize > 5 ? msgs[m].Data[5] : 0);
+                }
+            }
 
             cb_batch_init(&cbs);
             EnterCriticalSection(&g.GlobalLock);
@@ -3007,6 +3111,7 @@ static unsigned __stdcall RxThreadProc(void *pArg)
             cb_batch_fire(&cbs);
             break;
         } else {
+            logmsg("RxThread: pfReadMsgs unexpected ret=%ld numMsgs=%lu", ret, numMsgs);
             Sleep(10);
         }
     }
@@ -3045,6 +3150,9 @@ static void StopWorkerThread(void)
 static void StartRxThreadGlobal(void)
 {
     if (g.hRxThread) return;
+    if (!g.hRxWakeEvent) {
+        g.hRxWakeEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+    }
     g.RxThreadRun = 1;
     g.hRxThread = (HANDLE)_beginthreadex(NULL, 0, RxThreadProc, NULL, 0, NULL);
 }
@@ -3054,11 +3162,16 @@ static void StopRxThreadGlobal(void)
     HANDLE h = g.hRxThread;
     if (!h) return;
     g.RxThreadRun = 0;
+    if (g.hRxWakeEvent) SetEvent(g.hRxWakeEvent);
     LeaveCriticalSection(&g.GlobalLock);
     WaitForSingleObject(h, 2000);
     EnterCriticalSection(&g.GlobalLock);
     CloseHandle(h);
     g.hRxThread = NULL;
+    if (g.hRxWakeEvent) {
+        CloseHandle(g.hRxWakeEvent);
+        g.hRxWakeEvent = NULL;
+    }
 }
 
 /* =========================================================================
@@ -3130,7 +3243,7 @@ static int LoadAndProbeJ2534(void)
         g.DeviceOpen = 1;
         return 1;
     }
-    if (r == J2534_ERR_DEVICE_IN_USE) {
+    if (r == J2534_ERR_DEVICE_IN_USE || r == 0x0EL) {
         FreeLibrary(g.hJ2534Dll);
         g.hJ2534Dll = NULL;
         return -2;
@@ -3422,6 +3535,7 @@ PDU_API T_PDU_ERROR PDU_CALL PDUConstruct(CHAR8 *OptionStr, void *pAPITag)
     g.PhysStartMsgInd = 0;
     g.PhysTermination = 0;
     g.NextCoPHandle = 1;
+    g.LastVpwTxDoneUs = 0;
     g.VpwChannelID = (unsigned long)-1;
     g.VpwPassAllFilterID = (unsigned long)-1;
 
@@ -4825,7 +4939,8 @@ PDU_API T_PDU_ERROR PDU_CALL PDUSetUniqueRespIdTable(
         }
         for (p = 0; p < e->NumParamItems; p++) {
             PDU_PARAM_ITEM *pi = &e->pParams[p];
-            if (!IsUridParamId(pi->ComParamId) ||
+            int knownParam = (FindComParamDef(pi->ComParamId) != NULL);
+            if ((!IsUridParamId(pi->ComParamId) && !(knownParam && pi->ComParamClass == PDU_PC_UNIQUE_ID)) ||
                 (pi->ComParamClass != PDU_PC_UNIQUE_ID && pi->ComParamClass != PDU_PC_COM)) {
                 LOG1("PDUSetUniqueRespIdTable: invalid ComParamId=%u class=%u",
                     pi->ComParamId, pi->ComParamClass);
@@ -5007,6 +5122,20 @@ PDU_API T_PDU_ERROR PDU_CALL PDUStartComPrimitive(
                         return PDU_ERR_FCT_FAILED;
                     }
                     memcpy(de->pUniqueRespIds, se->pUniqueRespIds, se->NumUniqueRespIds * sizeof(UNUM32));
+                }
+                if (cop->NumReceiveCycles != 0) {
+                    logmsg("  ExpResp[%u]: type=%u accId=%u mpLen=%u mask=[%02X %02X %02X %02X] pat=[%02X %02X %02X %02X] nUrid=%u urid0=0x%08X",
+                        e, de->ResponseType, de->AcceptanceId, de->NumMaskPatternBytes,
+                        (de->NumMaskPatternBytes > 0 && de->pMaskData) ? de->pMaskData[0] : 0,
+                        (de->NumMaskPatternBytes > 1 && de->pMaskData) ? de->pMaskData[1] : 0,
+                        (de->NumMaskPatternBytes > 2 && de->pMaskData) ? de->pMaskData[2] : 0,
+                        (de->NumMaskPatternBytes > 3 && de->pMaskData) ? de->pMaskData[3] : 0,
+                        (de->NumMaskPatternBytes > 0 && de->pPatternData) ? de->pPatternData[0] : 0,
+                        (de->NumMaskPatternBytes > 1 && de->pPatternData) ? de->pPatternData[1] : 0,
+                        (de->NumMaskPatternBytes > 2 && de->pPatternData) ? de->pPatternData[2] : 0,
+                        (de->NumMaskPatternBytes > 3 && de->pPatternData) ? de->pPatternData[3] : 0,
+                        de->NumUniqueRespIds,
+                        (de->NumUniqueRespIds > 0 && de->pUniqueRespIds) ? de->pUniqueRespIds[0] : 0);
                 }
             }
         }
@@ -5677,10 +5806,16 @@ PDU_API T_PDU_ERROR PDU_CALL PDUIoCtl(
                 c->pActiveFilters->pFilterData = newArr;
                 c->pActiveFilters->NumFilterEntries = newCnt;
             }
+            logmsg("  Filter[%u]: type=%u num=%u cmpSz=%u mask=[%02X %02X %02X %02X] pat=[%02X %02X %02X %02X]",
+                fIdx, nf->FilterType, nf->FilterNumber, nf->FilterCompareSize,
+                nf->FilterMaskMessage[0], nf->FilterMaskMessage[1], nf->FilterMaskMessage[2], nf->FilterMaskMessage[3],
+                nf->FilterPatternMessage[0], nf->FilterPatternMessage[1], nf->FilterPatternMessage[2], nf->FilterPatternMessage[3]);
         }
 
         c->FilterOverrideByIoCtl = 1;
-        EnsureHardwarePassAllFilter();
+        if (c->BusTypeId == BUSTYPE_J1850_VPW) {
+            EnsureHardwarePassAllFilter();
+        }
         LOG1("PDUIoCtl: START_MSG_FILTER hCLL=%u activeCount=%u", hCLL, c->pActiveFilters->NumFilterEntries);
         LeaveCriticalSection(&g.GlobalLock);
         return PDU_STATUS_NOERROR;
