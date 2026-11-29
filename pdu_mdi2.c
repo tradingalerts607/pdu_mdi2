@@ -4041,11 +4041,11 @@ PDU_API T_PDU_ERROR PDU_CALL PDUGetVersion(UNUM32 hMod, PDU_VERSION_DATA *pVersi
     pVersionData->MVCI_Part1StandardVersion = 33620224UL;
     pVersionData->MVCI_Part2StandardVersion = 33685504UL;
     pVersionData->HwSerialNumber = 22124708UL;
-    strncpy(pVersionData->HwName, "MDI2", sizeof(pVersionData->HwName) - 1);
-    pVersionData->HwVersion = 0x00020000UL;
+    strncpy(pVersionData->HwName, "MDI", sizeof(pVersionData->HwName) - 1);
+    pVersionData->HwVersion = 65536UL; /* 0x00010000 - exact GM MDI validation value */
     pVersionData->HwDate = 637603840UL;
     pVersionData->HwInterface = 1UL;
-    strncpy(pVersionData->FwName, "MDI2", sizeof(pVersionData->FwName) - 1);
+    strncpy(pVersionData->FwName, "MDI", sizeof(pVersionData->FwName) - 1);
     pVersionData->FwVersion = 134440821UL;
     pVersionData->FwDate = 788925952UL;
     strncpy(pVersionData->VendorName, "Bosch", sizeof(pVersionData->VendorName) - 1);
