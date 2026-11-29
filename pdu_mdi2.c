@@ -722,6 +722,7 @@ typedef void (PDU_CALL *CALLBACKFNC)(
 #define J2534_ERR_TIMEOUT                   0x09L
 #define J2534_ERR_DEVICE_IN_USE             0x0EL
 #define J2534_ERR_BUFFER_EMPTY              0x10L
+#define J2534_ERR_BUFFER_OVERFLOW           0x12L
 #define J2534_ERR_CHANNEL_IN_USE            0x14L
 #define J2534_MAX_DATA_SIZE                 4128
 
@@ -3234,8 +3235,11 @@ static unsigned __stdcall RxThreadProc(void *pArg)
             lastOtherRet = ret;
         }
 
-        /* SAE J2534-1 04.04: accept populated messages on STATUS_NOERROR or partial ERR_TIMEOUT */
-        gotMsg = ((ret == J2534_STATUS_NOERROR || ret == J2534_ERR_TIMEOUT) &&
+        /* SAE J2534-1 04.04 & smj2534 FUN_1002eb10: accept populated messages on
+         * STATUS_NOERROR (0x00), partial ERR_TIMEOUT (0x09), or ERR_BUFFER_OVERFLOW (0x12) */
+        gotMsg = ((ret == J2534_STATUS_NOERROR ||
+                   ret == J2534_ERR_TIMEOUT ||
+                   ret == J2534_ERR_BUFFER_OVERFLOW) &&
                   numMsgs > 0 &&
                   (msg.DataSize > 0 || (msg.RxStatus & (START_OF_MSG | RX_BREAK | TX_INDICATION)) != 0));
 
