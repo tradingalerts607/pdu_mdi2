@@ -1016,10 +1016,10 @@ static const MDF_COMPARAM_DEF g_ComParamDefs[] = {
     /* Error Handling ComParams (PDU_PC_ERRHDL = 4) */
     { CP_RC21Handling,                "CP_RC21Handling",              NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
     { CP_RC21RequestTime,             "CP_RC21RequestTime",           NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
-    { CP_RC21CompletionTimeout,       "CP_RC21CompletionTimeout",     NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC21CompletionTimeout,       "CP_RC21CompletionTimeout",     NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         25000000UL, 0, 0, 0 },
     { CP_RC23Handling,                "CP_RC23Handling",              NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
-    { CP_RC23RequestTime,             "CP_RC23RequestTime",           NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
-    { CP_RC23CompletionTimeout,       "CP_RC23CompletionTimeout",     NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
+    { CP_RC23RequestTime,             "CP_RC23RequestTime",           NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         1000000UL,  0, 0, 0 },
+    { CP_RC23CompletionTimeout,       "CP_RC23CompletionTimeout",     NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         25000000UL, 0, 0, 0 },
     { CP_RC78Handling,                "CP_RC78Handling",              NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0UL,        0, 0, 0 },
     { CP_RC78CompletionTimeout,       "CP_RC78CompletionTimeout",     NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         25000000UL, 0, 0, 0 },
     { CP_RCByteOffset,                "CP_RCByteOffset",              NULL,                             PDU_PT_UNUM32,    PDU_PC_ERRHDL,         0xFFFFFFFFUL,0,0, 0 },
@@ -1196,6 +1196,18 @@ typedef struct {
     pdu_u64            RxDeadlineUs;
     pdu_u64            NextActionUs;
     UNUM32             TxMsgDoneTimestampUs;
+
+    /* Annex I.1.4 SAE J1850 VPW RC23 / RC21 & functional ECU deduplication */
+    int                Rc23WaitingReReq;
+    int                HasRc23Start;
+    pdu_u64            Rc23FirstNegUs;
+    UNUM8              Rc23NegEcus[16];
+    UNUM32             Rc23NegCount;
+    UNUM8              FuncPosEcus[16];
+    UNUM32             FuncPosCount;
+    int                Rc21WaitingReReq;
+    int                HasRc21Start;
+    pdu_u64            Rc21FirstNegUs;
 } COP_SLOT;
 
 typedef struct {
@@ -1846,11 +1858,12 @@ static void FreeURIDTableItem(PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl)
 
 static PDU_UNIQUE_RESP_ID_TABLE_ITEM *CreateDefaultURIDTemplate(void)
 {
+    /* Table J.1: Default J1850 VPW URID template (id = PDU_ID_UNDEF, EcuRespSourceAddress initial = 0xFF) */
     static const struct { UNUM32 id; UNUM32 val; } kDefaults[4] = {
         { CP_FuncRespFormatPriorityType, 0x48UL },
         { CP_FuncRespTargetAddr,         0x6BUL },
         { CP_PhysRespFormatPriorityType, 0x6CUL },
-        { CP_EcuRespSourceAddress,       0x10UL }
+        { CP_EcuRespSourceAddress,       0xFFUL }
     };
     PDU_UNIQUE_RESP_ID_TABLE_ITEM *tbl;
     PDU_ECU_UNIQUE_RESP_DATA *entry;
@@ -1951,15 +1964,15 @@ static void Cll_SyncURID(PDU_CONN_STATE *c)
     FreeVPWURIDTable(&c->ActiveURID);
 
     if (!c->URIDSetByApp) {
-        /* Prior to PDUSetUniqueRespIdTable: default catch-all entry (PDU_ID_UNDEF, J.1.3.2.2) */
+        /* Prior to PDUSetUniqueRespIdTable: default catch-all entry (PDU_ID_UNDEF, Table J.1 & J.1.3.2.2) */
         c->ActiveURID.pEntries = (VPW_URID_ENTRY *)calloc(1, sizeof(VPW_URID_ENTRY));
         if (c->ActiveURID.pEntries) {
             c->ActiveURID.NumEntries = 1;
             c->ActiveURID.pEntries[0].UniqueRespIdentifier = PDU_ID_UNDEF;
             c->ActiveURID.pEntries[0].IsCatchAll = 1;
-            c->ActiveURID.pEntries[0].FuncRespHdr = 0x48;
-            c->ActiveURID.pEntries[0].FuncRespTgt = 0x6B;
-            c->ActiveURID.pEntries[0].PhysRespHdr = 0x6C;
+            c->ActiveURID.pEntries[0].FuncRespHdr = (UNUM8)(CpBuffer_GetU32(&c->ActiveCP, CP_FuncRespFormatPriorityType, 0x48UL) & 0xFF);
+            c->ActiveURID.pEntries[0].FuncRespTgt = (UNUM8)(CpBuffer_GetU32(&c->ActiveCP, CP_FuncRespTargetAddr, 0x6BUL) & 0xFF);
+            c->ActiveURID.pEntries[0].PhysRespHdr = (UNUM8)(CpBuffer_GetU32(&c->ActiveCP, CP_PhysRespFormatPriorityType, 0x6CUL) & 0xFF);
             c->ActiveURID.pEntries[0].EcuSrcAddr = 0xFF;
         }
         return;
@@ -2010,7 +2023,7 @@ static void Cll_SyncURID(PDU_CONN_STATE *c)
                 break;
             }
         }
-        if (src->UniqueRespIdentifier == PDU_ID_UNDEF && !dst->HasSrcAddr) {
+        if (src->UniqueRespIdentifier == PDU_ID_UNDEF && (!dst->HasSrcAddr || dst->EcuSrcAddr == 0xFF)) {
             dst->IsCatchAll = 1;
         }
         logmsg("Cll_SyncURID: [%u] URID=0x%08X func=0x%02X/0x%02X phys=0x%02X src=0x%02X catchAll=%d",
@@ -2019,12 +2032,12 @@ static void Cll_SyncURID(PDU_CONN_STATE *c)
     }
 }
 
-/* Match 3-byte J1850 header against ActiveURID per 9.4.28.7 & Table 67 */
+/* Match 3-byte J1850 header against ActiveURID per 9.4.28.7, Table 67 & Annex J.1.3.2.2 */
 static int MatchURID(PDU_CONN_STATE *c, const UNUM8 *raw, UNUM32 rawLen,
                      UNUM8 testerAddr, UNUM32 *pMatchedUrid)
 {
     UNUM32 i;
-    int hasCatchAll = 0;
+    const VPW_URID_ENTRY *catchAllEntry = NULL;
 
     if (pMatchedUrid) *pMatchedUrid = PDU_ID_UNDEF;
     if (!c) return 0;
@@ -2044,7 +2057,7 @@ static int MatchURID(PDU_CONN_STATE *c, const UNUM8 *raw, UNUM32 rawLen,
         int physMatch = 0;
 
         if (e->IsCatchAll) {
-            hasCatchAll = 1;
+            catchAllEntry = e;
             continue;
         }
         if (e->HasSrcAddr && raw[2] != e->EcuSrcAddr) {
@@ -2068,10 +2081,23 @@ static int MatchURID(PDU_CONN_STATE *c, const UNUM8 *raw, UNUM32 rawLen,
         }
     }
 
-    /* 9.4.28.7.3: Unknown ECU handling via PDU_ID_UNDEF catch-all entry */
-    if (hasCatchAll) {
-        if (pMatchedUrid) *pMatchedUrid = PDU_ID_UNDEF;
-        return 1;
+    /* 9.4.28.7.3 & J.1.3.2.2: Unknown ECU handling via PDU_ID_UNDEF catch-all entry (rejects 0x08 FF chatter) */
+    if (catchAllEntry) {
+        UNUM8 fHdr = catchAllEntry->HasFuncHdr
+            ? catchAllEntry->FuncRespHdr
+            : (UNUM8)(CpBuffer_GetU32(&c->ActiveCP, CP_FuncRespFormatPriorityType, 0x48UL) & 0xFF);
+        UNUM8 fTgt = catchAllEntry->HasFuncTgt
+            ? catchAllEntry->FuncRespTgt
+            : (UNUM8)(CpBuffer_GetU32(&c->ActiveCP, CP_FuncRespTargetAddr, 0x6BUL) & 0xFF);
+        UNUM8 pHdr = catchAllEntry->HasPhysHdr
+            ? catchAllEntry->PhysRespHdr
+            : (UNUM8)(CpBuffer_GetU32(&c->ActiveCP, CP_PhysRespFormatPriorityType, 0x6CUL) & 0xFF);
+
+        if ((raw[0] == fHdr && (raw[1] == fTgt || raw[1] == testerAddr)) ||
+            ((raw[0] == pHdr || raw[0] == 0x6C || raw[0] == 0x2C) && raw[1] == testerAddr)) {
+            if (pMatchedUrid) *pMatchedUrid = PDU_ID_UNDEF;
+            return 1;
+        }
     }
     return 0;
 }
@@ -2419,8 +2445,50 @@ static void StepCllPrimitives(PDU_CONN_STATE *c, pdu_u64 nowUs, CB_BATCH *cbs)
             continue;
         }
 
-        /* RX timeout check on WaitingForRx */
+        /* RX timeout check on WaitingForRx (including Annex I.1.4 RC23 / RC21 re-request) */
         if (cop->WaitingForRx && cop->RxDeadlineUs > 0 && nowUs >= cop->RxDeadlineUs) {
+            if ((cop->Rc23WaitingReReq || cop->Rc21WaitingReReq) &&
+                !txBlocked && cop->CoPDataSize > 0 && cop->pCoPData) {
+                int timedOut = 0;
+                if (cop->Rc23WaitingReReq) {
+                    UNUM32 rc23Hdl = CpBuffer_GetU32(&c->ActiveCP, CP_RC23Handling, 0);
+                    UNUM32 rc23CompUs = CpBuffer_GetU32(&c->ActiveCP, CP_RC23CompletionTimeout, 25000000UL);
+                    if (rc23Hdl == 1 && cop->HasRc23Start && rc23CompUs > 0 &&
+                        (nowUs - cop->Rc23FirstNegUs) >= rc23CompUs) {
+                        timedOut = 1;
+                    }
+                }
+                if (cop->Rc21WaitingReReq) {
+                    UNUM32 rc21Hdl = CpBuffer_GetU32(&c->ActiveCP, CP_RC21Handling, 0);
+                    UNUM32 rc21CompUs = CpBuffer_GetU32(&c->ActiveCP, CP_RC21CompletionTimeout, 25000000UL);
+                    if (rc21Hdl == 1 && cop->HasRc21Start && rc21CompUs > 0 &&
+                        (nowUs - cop->Rc21FirstNegUs) >= rc21CompUs) {
+                        timedOut = 1;
+                    }
+                }
+                if (!timedOut) {
+                    /* Annex I.1.4.3(c): Re-request service after RC23/RC21 timer expires */
+                    logmsg("RC23/RC21 re-request CLL=%u hCoP=%u", c->hCLL, cop->hCoP);
+                    cop->Rc23WaitingReReq = 0;
+                    cop->Rc23NegCount = 0;
+                    cop->Rc21WaitingReReq = 0;
+                    TransmitCoPFrame(c, cop);
+                    cop->WaitingForRx = 1;
+                    cop->RxDeadlineUs = nowUs + (cop->Snap.P2MaxUs > 0 ? cop->Snap.P2MaxUs : ((pdu_u64)100000));
+                    if (c->BusTypeId == BUSTYPE_J1850_VPW && g.hRxWakeEvent) SetEvent(g.hRxWakeEvent);
+                    continue;
+                }
+                /* Annex I.1.4.3(b): Completion timeout reached -> emit RX_TIMEOUT even if other ECUs answered */
+                cop->Rc23WaitingReReq = 0;
+                cop->Rc23NegCount = 0;
+                cop->Rc21WaitingReReq = 0;
+                PushCllErrorEvent(c, cop->hCoP, cop->pCoPTag, PDU_ERR_EVT_RX_TIMEOUT, 0, cbs);
+                RecordFinishedCoP(c, cop->hCoP, PDU_COPST_FINISHED);
+                PushCllStatusEvent(c, cop->hCoP, cop->pCoPTag, PDU_COPST_FINISHED, cbs);
+                FreeCoPSlot(cop);
+                continue;
+            }
+
             cop->WaitingForRx = 0;
 
             if (cop->NumReceiveCycles == -2) {
@@ -2766,6 +2834,21 @@ static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 
     }
 
     if (!boundCop) {
+        /* Annex I.1.4 fallback: bind 0x7F <SID> <0x23/0x21/0x78> to active SendRecv CoP with matching SID */
+        if (!isEcho && !c->RawMode && payloadLen >= 3 && payloadPtr[0] == 0x7F &&
+            (payloadPtr[2] == 0x23 || payloadPtr[2] == 0x21 || payloadPtr[2] == 0x78)) {
+            for (i = 0; i < MAX_COPS_PER_CLL; i++) {
+                COP_SLOT *cop = &c->CoPs[i];
+                if (!cop->InUse || cop->State != PDU_COPST_EXECUTING || cop->NumReceiveCycles == 0) continue;
+                if (cop->CoPDataSize >= 1 && cop->pCoPData && cop->pCoPData[0] == payloadPtr[1]) {
+                    boundCop = cop;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!boundCop) {
         if (isDiagHdr && !isEcho) {
             logmsg("RX DROP (noBoundCoP) CLL=%u len=%u [%02X %02X %02X %02X]",
                 c->hCLL, payloadLen,
@@ -2777,13 +2860,101 @@ static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 
         return; /* Table 9: Unbound messages are discarded */
     }
 
-    /* Check Negative Response 0x7F RC78 (ResponsePending) timer extension if enabled */
-    if (!isEcho && payloadLen >= 3 && payloadPtr[0] == 0x7F && payloadPtr[2] == 0x78) {
-        UNUM32 rc78Hdl = CpBuffer_GetU32(&c->ActiveCP, CP_RC78Handling, 0);
-        if (rc78Hdl != 0 && boundCop->WaitingForRx) {
-            UNUM32 p2StarUs = CpBuffer_GetU32(&c->ActiveCP, CP_P2Star, 5000000UL);
-            boundCop->RxDeadlineUs = nowUs + p2StarUs;
-            return;
+    /* Annex I.1.4.3(e): Functional addressing duplicate ECU suppression */
+    if (!isEcho && !c->RawMode && msg->DataSize >= 3 && boundCop->Snap.RequestAddrMode == 2) {
+        UNUM8 ecuSrc = msg->Data[2];
+        UNUM32 k;
+        for (k = 0; k < boundCop->FuncPosCount; k++) {
+            if (boundCop->FuncPosEcus[k] == ecuSrc) {
+                /* Already delivered positive response for this ECU; ignore duplicate pos or subsequent neg */
+                return;
+            }
+        }
+    }
+
+    /* Negative Response 0x7F handling: RC78 (ResponsePending), RC23 (J1850 VPW Busy), RC21 (BusyRepeatRequest) */
+    if (!isEcho && !c->RawMode && payloadLen >= 3 && payloadPtr[0] == 0x7F) {
+        UNUM8 nrc = payloadPtr[2];
+        if (nrc == 0x78) {
+            UNUM32 rc78Hdl = CpBuffer_GetU32(&c->ActiveCP, CP_RC78Handling, 0);
+            if (rc78Hdl != 0 && boundCop->WaitingForRx) {
+                UNUM32 p2StarUs = CpBuffer_GetU32(&c->ActiveCP, CP_P2Star, 5000000UL);
+                boundCop->RxDeadlineUs = nowUs + p2StarUs;
+                return;
+            }
+        } else if (nrc == 0x23) {
+            UNUM32 rc23Hdl = CpBuffer_GetU32(&c->ActiveCP, CP_RC23Handling, 0);
+            if (rc23Hdl != 0) {
+                UNUM32 reqUs = CpBuffer_GetU32(&c->ActiveCP, CP_RC23RequestTime, 1000000UL);
+                UNUM32 waitUs;
+                if (reqUs == 0 && c->BusTypeId == BUSTYPE_J1850_VPW) reqUs = 1000000UL;
+                waitUs = (reqUs >= boundCop->Snap.P3MinUs) ? reqUs : boundCop->Snap.P3MinUs;
+
+                if (!boundCop->HasRc23Start) {
+                    boundCop->HasRc23Start = 1;
+                    boundCop->Rc23FirstNegUs = nowUs;
+                }
+                if (!boundCop->Rc23WaitingReReq) {
+                    /* Annex I.1.4.3(a/e): First ECU sets timer to max(CP_RC23RequestTime, CP_P3Min) */
+                    boundCop->Rc23WaitingReReq = 1;
+                    boundCop->WaitingForRx = 1;
+                    boundCop->RxDeadlineUs = nowUs + waitUs;
+                }
+                if (msg->DataSize >= 3 && boundCop->Snap.RequestAddrMode == 2) {
+                    UNUM8 ecuSrc = msg->Data[2];
+                    UNUM32 k;
+                    int exists = 0;
+                    for (k = 0; k < boundCop->Rc23NegCount; k++) {
+                        if (boundCop->Rc23NegEcus[k] == ecuSrc) { exists = 1; break; }
+                    }
+                    if (!exists && boundCop->Rc23NegCount < 16) {
+                        boundCop->Rc23NegEcus[boundCop->Rc23NegCount++] = ecuSrc;
+                    }
+                }
+                logmsg("RX RC23 CLL=%u hCoP=%u waitUs=%u", c->hCLL, boundCop->hCoP, waitUs);
+                return;
+            }
+        } else if (nrc == 0x21) {
+            UNUM32 rc21Hdl = CpBuffer_GetU32(&c->ActiveCP, CP_RC21Handling, 0);
+            if (rc21Hdl != 0) {
+                UNUM32 reqUs = CpBuffer_GetU32(&c->ActiveCP, CP_RC21RequestTime, 0);
+                UNUM32 waitUs = (reqUs >= boundCop->Snap.P3MinUs) ? reqUs : boundCop->Snap.P3MinUs;
+                if (waitUs == 0) waitUs = 55000UL;
+                if (!boundCop->HasRc21Start) {
+                    boundCop->HasRc21Start = 1;
+                    boundCop->Rc21FirstNegUs = nowUs;
+                }
+                boundCop->Rc21WaitingReReq = 1;
+                boundCop->WaitingForRx = 1;
+                boundCop->RxDeadlineUs = nowUs + waitUs;
+                logmsg("RX RC21 CLL=%u hCoP=%u waitUs=%u", c->hCLL, boundCop->hCoP, waitUs);
+                return;
+            }
+        }
+    } else if (!isEcho && !c->RawMode && msg->DataSize >= 3) {
+        /* Positive response received: update Annex I.1.4(d/e) state */
+        if (boundCop->Snap.RequestAddrMode == 2) {
+            UNUM8 ecuSrc = msg->Data[2];
+            UNUM32 k;
+            if (boundCop->FuncPosCount < 16) {
+                boundCop->FuncPosEcus[boundCop->FuncPosCount++] = ecuSrc;
+            }
+            for (k = 0; k < boundCop->Rc23NegCount; k++) {
+                if (boundCop->Rc23NegEcus[k] == ecuSrc) {
+                    UNUM32 rem = boundCop->Rc23NegCount - k - 1;
+                    if (rem > 0) {
+                        memmove(&boundCop->Rc23NegEcus[k], &boundCop->Rc23NegEcus[k + 1], rem);
+                    }
+                    boundCop->Rc23NegCount--;
+                    break;
+                }
+            }
+            if (boundCop->Rc23NegCount == 0) {
+                boundCop->Rc23WaitingReReq = 0;
+            }
+        } else {
+            boundCop->Rc23WaitingReReq = 0;
+            boundCop->Rc21WaitingReReq = 0;
         }
     }
 
@@ -2892,8 +3063,11 @@ static void DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 
     boundCop->RecvCount++;
 
     if (boundCop->NumReceiveCycles == -2) {
-        /* IS-MULTIPLE (-2): reset P2Max timer on each matching response */
-        boundCop->RxDeadlineUs = nowUs + (boundCop->Snap.P2MaxUs > 0 ? boundCop->Snap.P2MaxUs : ((pdu_u64)100000));
+        /* IS-MULTIPLE (-2): reset P2Max unless another ECU still holds an active RC23 timer (I.1.4.3(e)) */
+        pdu_u64 p2Next = nowUs + (boundCop->Snap.P2MaxUs > 0 ? boundCop->Snap.P2MaxUs : ((pdu_u64)100000));
+        if (!boundCop->Rc23WaitingReReq || p2Next > boundCop->RxDeadlineUs) {
+            boundCop->RxDeadlineUs = p2Next;
+        }
     } else if (boundCop->NumReceiveCycles == -1) {
         /* IS-CYCLIC (-1): after first response on SendRecv, move to receive-only mode (Table 9) */
         boundCop->InRecvOnlyMode = 1;
