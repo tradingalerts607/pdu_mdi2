@@ -1282,6 +1282,11 @@ typedef struct {
     int                            TxQueueSuspended;
     UNUM32                         LockMaskHeld;
     pdu_u64                        NextTesterPresentUs;
+    UNUM32                         TxCount;
+    UNUM8                          LastTxHdr;
+    UNUM8                          LastTxDst;
+    UNUM8                          LastTxSid;
+    pdu_u64                        LastTxUs;
 
     /* Multi-CoP slots (finished history is tracked globally in g.FinishedRing) */
     COP_SLOT                       CoPs[MAX_COPS_PER_CLL];
@@ -2270,6 +2275,44 @@ static int IsVpwDiagnosticOrTesterFrame(const UNUM8 *raw, UNUM32 rawLen, UNUM8 t
     return (dst == 0x6B || dst == 0x6A || dst == 0xFE || dst == testerAddr);
 }
 
+/*
+ * Context-aware Class 2 RX acceptance:
+ * 1. Always accept diagnostic/tester frames (6C F1 <ecu> ..., 48 6B ..., etc.) and explicit PASS filter masks.
+ * 2. In RawMode passive monitor sessions (TxCount == 0, e.g. Tech2Win Class 2 SOH check), accept Class 2
+ *    broadcasts (08 FF <ecu> 03, 28 FF ..., etc.) with queue backpressure cap (EvtQ.count < 32).
+ * 3. In RawMode Class 2 Message Monitor Ping sessions (TX [6C FE F1 20]) or functional J2178 status queries
+ *    ((LastTxHdr & 0x04) == 0 && LastTxDst != 0x6A, e.g. TX [49 FE F1 06]), keep passing 08 FF / 28 FF SOH
+ *    and functional status frames so pinged modules stay Active continuously instead of timing out after 2s!
+ * 4. During physical single-ECU / diagnostic 0x6C sessions (e.g. 6C 10 F1 ..., 6C FE F1 19 ...), suppress
+ *    unsolicited inter-module chatter so Tech2Win's emulated 68332 VCI RX FIFO never overflows in menus.
+ */
+static int ShouldAcceptVpwRxFrame(const PDU_CONN_STATE *c, const PASSTHRU_MSG *msg,
+                                  pdu_u64 nowUs, UNUM8 testerAddr, int isDiagHdr)
+{
+    UNUSED(msg);
+    UNUSED(nowUs);
+    UNUSED(testerAddr);
+    if (isDiagHdr) return 1;
+    if (!c || c->BusTypeId != BUSTYPE_J1850_VPW) return 1;
+    if (Cll_HasSpecificPassFilter(c)) return 1;
+    if (!c->RawMode) return 1; /* Non-Raw mode filters via URID + ExpectedResponse */
+    if (c->EvtQ.count >= 32) return 0; /* Backpressure guard against unread FIFO buildup */
+
+    if (c->TxCount == 0) {
+        /* Passive Class 2 bus / SOH monitor (no diagnostic TX sent on this CLL) */
+        return 1;
+    }
+    if ((c->LastTxHdr & 0x04) == 0 && c->LastTxDst != 0x6A) {
+        /* Functional J2178 status query (e.g. [49 FE F1 06]): pass functional reports & SOH */
+        return 1;
+    }
+    if (c->LastTxHdr == 0x6C && c->LastTxDst == 0xFE && c->LastTxSid == 0x20) {
+        /* Class 2 Message Monitor broadcast ping [6C FE F1 20]: keep passing 08 FF <ecu> 03 SOH heartbeats! */
+        return 1;
+    }
+    return 0;
+}
+
 /* =========================================================================
  * ComPrimitive Lifecycle, ExpectedResponse Matching & J1850 Framing
  * ========================================================================= */
@@ -2477,8 +2520,14 @@ static long TransmitCoPFrame(PDU_CONN_STATE *c, COP_SLOT *cop)
     ret = g.pfWriteMsgs(g.VpwChannelID, &tx, &numMsgs, 500);
     logmsg("TX pfWriteMsgs ret=%ld numMsgs=%lu", ret, numMsgs);
     if (ret == J2534_STATUS_NOERROR) {
+        pdu_u64 txDone64 = GetTimestampUs64();
         cop->TxMsgDoneTimestampUs = GetTimestampUs();
-        g.LastVpwTxDoneUs = GetTimestampUs64();
+        g.LastVpwTxDoneUs = txDone64;
+        c->TxCount++;
+        c->LastTxHdr = (tx.DataSize > 0) ? tx.Data[0] : 0;
+        c->LastTxDst = (tx.DataSize > 1) ? tx.Data[1] : 0;
+        c->LastTxSid = (tx.DataSize > 3) ? tx.Data[3] : 0;
+        c->LastTxUs = txDone64;
     }
     return ret;
 }
@@ -2879,9 +2928,9 @@ static int DispatchRxToCll(PDU_CONN_STATE *c, const PASSTHRU_MSG *msg, pdu_u64 n
             }
             return 0;
         }
-        /* Hardware J1850NodeAddr (0xF1) parity: drop unsolicited Class 2 operational chatter
-         * (08 FF SOH, 28 FF, 8A F3, E8 FF, etc.) unless client set a specific non-zero PASS mask! */
-        if (c->BusTypeId == BUSTYPE_J1850_VPW && !isDiagHdr && !Cll_HasSpecificPassFilter(c)) {
+        /* Context-aware Class 2 chatter filter (passes SOH/status in passive & 0x49 functional modes;
+         * blocks unsolicited chatter during 0x6C diagnostic sessions and menu idle) */
+        if (!ShouldAcceptVpwRxFrame(c, msg, nowUs, testerAddr, isDiagHdr)) {
             if (pChatterDropped) *pChatterDropped = 1;
             return 0;
         }
@@ -3371,11 +3420,9 @@ static unsigned __stdcall RxThreadProc(void *pArg)
 
             if (msg.DataSize > 0) {
                 /* Physical 10.4 kbps Class 2 VPW frame time is ~8.5-11 ms; if USB buffered multiple
-                 * diagnostic frames back-to-back (< 5 ms apart), pace delivery before acquiring
-                 * GlobalLock so Tech2Win's emulated 16 MHz 68332 VCI RX FIFO never overflows! */
-                if ((msg.RxStatus & TX_MSG_TYPE) == 0 &&
-                    IsVpwDiagnosticOrTesterFrame(msg.Data, (UNUM32)msg.DataSize, 0xF1) &&
-                    lastDispatchUs != 0) {
+                 * frames back-to-back (< 5 ms apart), pace delivery before acquiring GlobalLock
+                 * so Tech2Win's emulated 16 MHz 68332 VCI RX FIFO never overflows! */
+                if ((msg.RxStatus & TX_MSG_TYPE) == 0 && lastDispatchUs != 0) {
                     pdu_u64 sinceLastUs = GetTimestampUs64() - lastDispatchUs;
                     if (sinceLastUs < ((pdu_u64)5000)) {
                         Sleep(4);
@@ -4982,6 +5029,11 @@ PDU_API T_PDU_ERROR PDU_CALL PDUDisconnect(UNUM32 hMod, UNUM32 hCLL)
     CancelAllCoPs(c, 1, &cbs);
     AutoUnlockResourceForCll(c, &cbs);
     c->CllState = PDU_CLLST_OFFLINE;
+    c->TxCount = 0;
+    c->LastTxHdr = 0;
+    c->LastTxDst = 0;
+    c->LastTxSid = 0;
+    c->LastTxUs = 0;
     if (c->BusTypeId == BUSTYPE_J1850_VPW) {
         ReleaseVpwPhysicalChannel();
     }
